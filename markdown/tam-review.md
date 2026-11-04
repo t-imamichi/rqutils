@@ -1,6 +1,7 @@
 # Truncated Arnoldi review
 
-Review of the `truncated-arnoldi/` package (TAM/TPM) against rqutils, compared with branch `dev`.
+Review of the [`truncated-arnoldi`](https://github.ibm.com/ibm-q-research/truncated-arnoldi) package
+(TAM/TPM) against rqutils, compared with branch `dev`.
 2026-11-04. Experiments were throwaway scripts; none is committed.
 
 **Recommendation:** leave rqutils unchanged. Treat TAM as a candidate *subspace selector* for
