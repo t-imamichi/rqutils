@@ -756,7 +756,7 @@ class TestRealGroupSplit:
         return split, unsplit, states
 
     def test_split_matches_unsplit(self):
-        """Bit-identical on jax 0.11, 1 ulp apart on 0.12.1; casting the complex groups real moves it 1.7."""
+        """Bit-identical on jax 0.11, 1 ulp apart on 0.12.1; casting complex groups real moves the eigenvalue 1.7."""
         split, unsplit, states = self.split_and_unsplit()
         a, b = (sqd(h, states, matvec=Matvec.TABLES) for h in (split, unsplit))
         assert a[0] == pytest.approx(b[0], rel=1e-14, abs=0)
@@ -914,7 +914,7 @@ class TestSparseKernels:
     def test_zero_factor_pairs_are_not_stored(self):
         """XX+YY cancels on aligned spins; storing those zeros cost 1.18-1.59x per solve on CPU.
 
-        Without :func:`_drop_zeros` this fixture stores 24 entries for ``hproj``'s 12 nonzero ones.
+        Without :func:`_nonzero_pairs` this fixture stores 24 entries for ``hproj``'s 12 nonzero ones.
         """
         strings = ["ZZII", "IZZI", "XXII", "YYII", "IXXI", "IYYI", "IIXX", "IIYY"]
         coeffs = [0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
@@ -954,6 +954,33 @@ class TestSparseKernels:
         monkeypatch.setattr(sparse_module, "_MAX_STATES", 11)
         with pytest.raises(ValueError, match="12 entries"):
             sparse_operator_of(h, states, 16)
+
+    def test_zero_filter_batches_do_not_move_the_operator(self, monkeypatch):
+        """One group per :func:`_nonzero_pairs` call builds the operator that one call for all groups does.
+
+        Every other fixture fits one batch, so only this one reaches the split across batches.
+        """
+        import rqutils.sqd._sparse as sparse_module
+
+        rng = np.random.default_rng(20261002)
+        strings, coeffs, states = sparse_fixture("mixed", rng)
+        h = PauliSumXZ.from_paulisum((strings, coeffs.tolist()))
+        states_u, whole = sparse_operator_of(h, states, 32)
+        calls = []
+        monkeypatch.setattr(sparse_module, "_FILTER_CHUNKS", 0)
+        monkeypatch.setattr(
+            sparse_module,
+            "_entry_factors",
+            lambda *a, f=sparse_module._entry_factors: calls.append(1) or f(*a),
+        )
+        _, split = sparse_operator_of(h, states, 32)
+        assert len(calls) == h.x.shape[0] - int(h.identity_first) + 1, (
+            "one per group, then the build"
+        )
+        assert all(
+            np.array_equal(np.asarray(a), np.asarray(b)) for a, b in zip(whole, split, strict=True)
+        )
+        assert_matches_indices(_apply_pairs, split, h, states_u, len(states), rng)
 
     def test_entry_count_guard(self):
         """Raises before allocating: the passing side is every sparse solve in this file."""

@@ -1,6 +1,7 @@
 """``_drop_zeros`` eager against the library's jitted ``_compact``: first call, warm call, whole build.
 
-Fixture as ``poc/sparse/prune.py``. Each ``(pattern, size, arm)`` runs in a fresh subprocess, so ``first``
+Fixture as ``poc/sparse/prune.py``, with ``_nonzero_pairs`` bypassed so ``_drop_zeros`` sees the zeros it was
+measured on. Each ``(pattern, size, arm)`` runs in a fresh subprocess, so ``first``
 pays every compile; ``warm`` is the min of ``--rounds`` further calls on the same inputs. Both sync once for
 the count, and the eager arm must return the library's arrays exactly. With ``--cache-min-secs`` each
 child runs twice on a fresh persistent compile cache (that minimum compile time), and the
@@ -78,6 +79,7 @@ def child(pattern, log2, arm):
         return out
 
     sm._drop_zeros = timed  # ty: ignore[invalid-assignment]
+    sm._nonzero_pairs = lambda pairs, *_: pairs  # ty: ignore[invalid-assignment]
     t0 = time.perf_counter()
     jax.block_until_ready(sm._sparse_operator(h, states_u, pairs))
     build = time.perf_counter() - t0

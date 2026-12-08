@@ -1,7 +1,7 @@
 """``"pairs"`` with and without its exact-zero entries (``_drop_zeros``): build, solve, memory.
 
 Fixture as ``poc/sparse/gpu.py``: spinchain's open-XXZ ``xxz`` with Hamming-shell subspaces. ``all`` patches
-``_drop_zeros`` out, ``nonzero`` is the library; one host search serves both. Each arm warms up once, then
+``_nonzero_pairs`` and ``_drop_zeros`` out, ``nonzero`` is the library; one host search serves both. Each arm warms up once, then
 ``--rounds`` interleaved solves. The eigenvalues must agree to ``1e-12``, not bit for bit: dropping
 entries moves chunk boundaries, and a chunk adds its ``out[i]`` updates before its ``out[j]``, so a row's
 sum is reordered. ``codes`` is ``nonzero`` with each factor a ``uint8`` index into a table of the distinct
@@ -52,7 +52,7 @@ def counted_ground_locg(*args, **kwargs):
 
 
 solve_mod.ground_locg = counted_ground_locg  # ty: ignore[invalid-assignment]
-library_drop = sm._drop_zeros
+library_drop, library_filter = sm._drop_zeros, sm._nonzero_pairs
 ARMS = {
     "all": lambda t, s, d, chunk, size: (t, s, d),
     "nonzero": library_drop,
@@ -113,13 +113,15 @@ RUN = {"all": sm._run_sparse, "nonzero": sm._run_sparse, "codes": run_codes}
 
 def build(h, states_u, pairs, arm):
     sm._drop_zeros = ARMS[arm]  # ty: ignore[invalid-assignment]
+    if arm == "all":  # the zeros are dropped before _drop_zeros too, so bypass both
+        sm._nonzero_pairs = lambda pairs, *_: pairs  # ty: ignore[invalid-assignment]
     try:
         t0 = time.perf_counter()
         operator = sm._sparse_operator(h, states_u, pairs)
         operator = jax.block_until_ready(encode(operator) if arm == "codes" else operator)
         return operator, time.perf_counter() - t0
     finally:
-        sm._drop_zeros = library_drop
+        sm._drop_zeros, sm._nonzero_pairs = library_drop, library_filter
 
 
 def solve(h, states_u, operator, size, arm):

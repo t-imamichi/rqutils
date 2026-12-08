@@ -3,8 +3,8 @@
 `poc/sparse/prune.py` (§8) at `0c137dd` plus the change, one Apple M1 (8 cores, 16 GiB), 2026-10-02;
 the GH200 in §6.
 Fixture as `poc/sparse/gpu.md`: spinchain's open-XXZ `xxz` at n=60, `δ = 0.5`, `type1` (`J = 62`) and
-`type2` (`J = 120`), Hamming-shell subspaces around both Néel states. In the library since, as
-`_drop_zeros`; the factor codes (§4) are not.
+`type2` (`J = 120`), Hamming-shell subspaces around both Néel states. In the library since, now as
+`_nonzero_pairs` before the sort (§2); the factor codes (§4) are not.
 
 ## 1. The zeros
 
@@ -21,10 +21,14 @@ The distinct values are `{0, ±0.5, 0.5i}` (`type1`) and `{0, ±0.5, −0.5+0.5i
 
 ## 2. The filter
 
-`_drop_zeros` runs after `_entry_factors`, on the sorted chunks: keep the entries with `d != 0` in order
-(`jnp.nonzero` with a host-counted size), re-pad to a size class with the padding convention (`i = j =
-size - 1`, `d = 0`). So the kept entries and their factors are exactly the unfiltered build's. The
-residual check keeps reading the unfiltered `pairs`, so it vouches for the filter rather than sharing it.
+Measured here as `_drop_zeros` after `_entry_factors`, on the sorted chunks: keep the entries with
+`d != 0` in order (`jnp.nonzero` with a host-counted size), re-pad to a size class (`i = j`, `d = 0`).
+Since 2026-12-09 the zeros go earlier, in `_nonzero_pairs`: each group's factors are computed before the
+cross-group sort, so the int32 entry guard counts stored entries, not searched ones, and the sort sees
+only those. `_drop_zeros` still compacts, dropping the padding. The build's operator is bit-identical to
+the version measured here (n=60, `type1`/`type2`, `2^12`–`2^21`), and its warm time 0.62–1.19× that
+version's. That comparison is `/tmp`-only, not a committed script. The residual check keeps reading the
+unfiltered `pairs`, so it vouches for both filters rather than sharing them.
 
 ## 3. Results
 
@@ -128,7 +132,8 @@ contention's noise; on CPU it is 1.00–1.01× (§4).
 | `--log2-sizes` | `17 19` | subspace sizes `2^k` |
 | `--rounds` | `5` | interleaved solves per arm after one warm-up |
 
-One host search serves every arm; each build runs twice, the second timed. Eigenvalues must agree to
+One host search serves every arm; each build runs twice, the second timed. `all` bypasses
+`_nonzero_pairs` as well as `_drop_zeros`, without which it would store the zeros-free operator too. Eigenvalues must agree to
 `1e-12`, and `codes` must equal `nonzero` bit for bit on CPU only: a GPU's atomic scatter-add
 sums in no fixed order, which tripped that check on the GH200's first run. Runs here: two arms at the default (5 rounds), then
 `--rounds 3` (§3's build column), then all three arms at `--rounds 3`, with the `encode` described in §4. §6: `--log2-sizes 20 22` on the

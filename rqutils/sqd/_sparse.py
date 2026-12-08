@@ -22,6 +22,8 @@ _CHUNK = 1 << 15
 #: ``"pairs"``' chunk on a GPU, which ``_CHUNK`` under-fills: 2.71x/1.37x per iteration on a GH200 at
 #: ``2^20``/``2^22``, the smallest size on the plateau, +8 MiB temp (``poc/sparse/tune.md``).
 _GPU_PAIRS_CHUNK = 1 << 19
+#: Chunks of entries per :func:`_nonzero_pairs` call; groups are batched up to it.
+_FILTER_CHUNKS = 64
 
 
 def _chunk() -> int:
@@ -232,17 +234,37 @@ def _nonzero_pairs(
     kmax: int,
     chunk: int,
 ) -> dict[int, tuple[np.ndarray, np.ndarray]]:
-    """``pairs`` without its exactly-zero-factor entries, a group at a time, so :func:`_check_entries` counts the stored ones."""
-    size, out = states_u.shape[0], {}
+    """``pairs`` without its exactly-zero-factor entries, so :func:`_check_entries` counts the stored ones.
+
+    Groups are batched to about ``_FILTER_CHUNKS * chunk`` entries per call, each batch padded to its own
+    size class: one full chunk per group made a small build ~10x slower. Only a bool mask comes back.
+    """
+    size, batches, held = states_u.shape[0], [[]], 0
     for grp in groups:
-        i, j = pairs[grp]
-        length = _size_class(-(-len(i) // chunk)) * chunk  # size classes bound the recompiles
-        t, s = (np.pad(a, (0, length - len(a)), constant_values=size - 1) for a in (i, j))
-        g = np.full(length, grp, np.int32)
-        chunks = (jnp.asarray(a.reshape(-1, chunk)) for a in (t, s, g))
-        d = _entry_factors(*chunks, z, c, states_u, kmax)
-        keep = np.asarray(d).ravel()[: len(i)] != 0
-        out[grp] = i[keep], j[keep]
+        if batches[-1] and held + len(pairs[grp][0]) > _FILTER_CHUNKS * chunk:
+            batches.append([])
+            held = 0
+        batches[-1].append(grp)
+        held += len(pairs[grp][0])
+    masks = []
+    for batch in filter(None, batches):
+        sizes = [len(pairs[g][0]) for g in batch]
+        count = sum(sizes)
+        width = min(chunk, _size_class(count))
+        pad = _size_class(-(-count // width)) * width - count
+        t, s = (
+            np.concatenate([*(pairs[g][k] for g in batch), np.full(pad, size - 1, np.int32)])
+            for k in (0, 1)
+        )
+        g = np.repeat(np.asarray(batch + [0], np.int32), sizes + [pad])
+        chunks = (jnp.asarray(a.reshape(-1, width)) for a in (t, s, g))
+        masks.append(
+            (batch, sizes, _entry_factors(*chunks, z, c, states_u, kmax).ravel()[:count] != 0)
+        )
+    out = {}
+    for batch, sizes, mask in masks:
+        for grp, keep in zip(batch, np.split(np.asarray(mask), np.cumsum(sizes)[:-1]), strict=True):
+            out[grp] = pairs[grp][0][keep], pairs[grp][1][keep]
     return out
 
 
@@ -251,8 +273,9 @@ def _drop_zeros(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """``(t, s, d)`` without the entries whose factor is exactly zero, order kept, re-padded to a size class.
 
-    XX+YY hops cancel on aligned spins: 86% of spinchain's ``type1`` pairs, 32% of ``type2``'s
-    (``poc/sparse/prune.md``). The check reads the unfiltered ``pairs``, so it vouches for this filter.
+    :func:`_nonzero_pairs` has dropped the searched zeros already (XX+YY hops cancel on aligned spins: 86% of
+    ``type1``'s pairs, ``poc/sparse/prune.md``); this drops the padding and any factor the post-sort pass
+    finds zero. The check reads the unfiltered ``pairs``, so it vouches for both filters.
     ``devices`` splits them into that many contiguous slices, sizes within one (``markdown/pairs-mesh-proposal.md`` §4.1).
     """
     count = int(jnp.count_nonzero(d))
@@ -299,13 +322,13 @@ def _sparse_operator(
 
     Each transition once, sorted by ``i`` across groups so ``out[i]`` and ``vec[i]`` are local
     (``NOTES.md``, "sqd sparse kernels: pairs sorted by i"); padding entries have equal endpoints and a
-    zero factor, and so does no stored pair (:func:`_drop_zeros`). ``pairs`` is :func:`_group_pairs`'
+    zero factor, and so does no stored pair (:func:`_nonzero_pairs`). ``pairs`` is :func:`_group_pairs`'
     output, searched here when not given. Under a non-empty ``mesh`` the entries are one contiguous slice
     per device, ``(devices, chunks, chunk)`` partitioned on the device axis, and ``d0`` is partitioned as
     ``vec`` is: term-parallel, for :func:`_apply_pairs_mesh`.
 
     Raises:
-        ValueError: If the entry count reaches :math:`2^{31}` -- see :func:`_check_entries`.
+        ValueError: If the stored entry count reaches :math:`2^{31}` -- see :func:`_check_entries`.
     """
     size, chunk = states_u.shape[0], _chunk()
     z, c = jnp.asarray(hamiltonian.z), jnp.asarray(hamiltonian.c)
