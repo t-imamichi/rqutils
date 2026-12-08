@@ -381,5 +381,5 @@ class TestWithDiagonalsReturnType:
             "pair = matrix_exp(m, with_diagonals=True)\n"
             "_ = pair.index\n",
             "matrix_exp's with_diagonals overloads",
-            rules=("unresolved-attribute", "not-iterable"),
+            rules=("missing-attribute", "missing-union-attribute", "not-iterable"),
         )

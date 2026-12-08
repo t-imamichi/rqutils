@@ -1,7 +1,12 @@
 [global]
 line-length = 100
 disable = ["MD013", "MD014"]
+exclude = ["truncated-arnoldi"]  # a separate repo cloned here
 
 [MD033]
 # Collapsible sections in the request memos.
 allowed-elements = ["details", "summary"]
+
+[MD076]
+# Items continued after a blank line, as the write-ups wrap them.
+allow-loose-continuation = true

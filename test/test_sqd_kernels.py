@@ -755,12 +755,12 @@ class TestRealGroupSplit:
         assert [len(_group_parts(h)) for h in (split, unsplit)] == [2, 1], "one arm must not split"
         return split, unsplit, states
 
-    def test_split_is_bit_identical_to_unsplit(self):
-        """A real diagonal times a complex entry equals a zero-imaginary complex one exactly."""
+    def test_split_matches_unsplit(self):
+        """Bit-identical on jax 0.11, 1 ulp apart on 0.12.1; casting the complex groups real moves it 1.7."""
         split, unsplit, states = self.split_and_unsplit()
         a, b = (sqd(h, states, matvec=Matvec.TABLES) for h in (split, unsplit))
-        assert a[0] == b[0]
-        assert np.array_equal(a[1], b[1])
+        assert a[0] == pytest.approx(b[0], rel=1e-14, abs=0)
+        np.testing.assert_allclose(a[1], b[1], rtol=0, atol=1e-13)
 
     def test_tables_caches_the_real_diagonals_in_float64(self):
         """8 B per state per real group less temp: the split is taken, not just computed."""
@@ -940,6 +940,20 @@ class TestSparseKernels:
         states_u, operator = sparse_operator_of(h, states, 32)
         assert all(a.shape[-1] == 64 for a in operator[1:]), [a.shape for a in operator[1:]]
         assert_matches_indices(_apply_pairs, operator, h, states_u, len(states), rng)
+
+    def test_entry_count_guard_counts_stored_entries(self, monkeypatch):
+        """The int32 guard counts entries after the zero drop: it once counted 24 here, raising on 12 stored."""
+        import rqutils.sqd._sparse as sparse_module
+
+        strings = ["ZZII", "IZZI", "XXII", "YYII", "IXXI", "IYYI", "IIXX", "IIYY"]
+        coeffs = [0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        states = np.array([[(k >> q) & 1 for q in range(4)] for k in range(16)], np.uint8)
+        h = PauliSumXZ.from_paulisum((strings, coeffs))
+        monkeypatch.setattr(sparse_module, "_MAX_STATES", 12)
+        sparse_operator_of(h, states, 16)
+        monkeypatch.setattr(sparse_module, "_MAX_STATES", 11)
+        with pytest.raises(ValueError, match="12 entries"):
+            sparse_operator_of(h, states, 16)
 
     def test_entry_count_guard(self):
         """Raises before allocating: the passing side is every sparse solve in this file."""
@@ -1186,17 +1200,3 @@ class TestPairsOrder:
         assert sorted(zip(i[real].tolist(), j[real].tolist())) == sorted(
             zip(gi.tolist(), gj.tolist())
         )
-    def test_entry_count_guard_counts_stored_entries(self, monkeypatch):
-        """The int32 guard counts entries after the zero drop: it once counted 24 here, raising on 12 stored."""
-        import rqutils.sqd._sparse as sparse_module
-
-        strings = ["ZZII", "IZZI", "XXII", "YYII", "IXXI", "IYYI", "IIXX", "IIYY"]
-        coeffs = [0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
-        states = np.array([[(k >> q) & 1 for q in range(4)] for k in range(16)], np.uint8)
-        h = PauliSumXZ.from_paulisum((strings, coeffs))
-        monkeypatch.setattr(sparse_module, "_MAX_STATES", 12)
-        sparse_operator_of(h, states, 16)
-        monkeypatch.setattr(sparse_module, "_MAX_STATES", 11)
-        with pytest.raises(ValueError, match="12 entries"):
-            sparse_operator_of(h, states, 16)
-

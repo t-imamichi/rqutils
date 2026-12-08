@@ -3,7 +3,7 @@
 Reply to `markdown/spinchain/rqutils-tol-request.md`, from the `rqutils` side. Branch `dev`, version still `0.2.0`
 (unreleased).
 
-> # ⚠️ SUPERSEDED 2026-09-01 — `tol` no longer exists
+> ## ⚠️ SUPERSEDED 2026-09-01 — `tol` no longer exists
 >
 > **Do not copy code from this document.** `tol` was removed and replaced by the pair `atol`/`rtol`,
 > so every `tol=` call below raises `TypeError`. Convergence is now
