@@ -3,7 +3,7 @@
 import functools
 import logging
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 
 import jax
@@ -31,6 +31,19 @@ def _chunk() -> int:
     return _GPU_PAIRS_CHUNK if jax.default_backend() == "gpu" else _CHUNK
 
 
+def _flat_pairs(
+    pairs: dict[int, tuple[np.ndarray, np.ndarray]], groups: Iterable[int], alloc: Callable
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[int]]:
+    """``alloc(count)``'s ``(i, j, group)`` holding ``groups``' pairs in order, then padding; and each group's count."""
+    groups = list(groups)
+    sizes = [len(pairs[g][0]) for g in groups]
+    i, j, grp = alloc(count := sum(sizes))
+    for k, out in enumerate((i, j)):  # the empty array: no group but the identity
+        np.concatenate([np.empty(0, np.int32), *(pairs[g][k] for g in groups)], out=out[:count])
+    grp[:count] = np.repeat(np.asarray(groups, np.int32), sizes)
+    return i, j, grp, sizes
+
+
 def _pairs_sorted_on_device(
     pairs: dict[int, tuple[np.ndarray, np.ndarray]], groups: range, alloc: Callable
 ) -> list[jax.Array]:
@@ -39,11 +52,7 @@ def _pairs_sorted_on_device(
     Stable, so a row's pairs keep group order. 1.12-1.50x per build-plus-solve over a host counting sort
     on a GH200, 0.98-0.99x on an M1 (``poc/sparse/pairs-sort.md``).
     """
-    sizes = [len(pairs[g][0]) for g in groups]
-    i, j, grp = alloc(count := sum(sizes))
-    for k, out in enumerate((i, j)):  # the empty array: no group but the identity
-        np.concatenate([np.empty(0, np.int32), *(pairs[g][k] for g in groups)], out=out[:count])
-    grp[:count] = np.repeat(np.asarray(groups, np.int32), sizes)
+    i, j, grp, _ = _flat_pairs(pairs, groups, alloc)
     # Padding's i is size - 1, above every pair's i < j, so it sorts last.
     i, j, grp = map(jnp.asarray, (i, j, grp))
     order = jnp.argsort(i, stable=True)
@@ -57,6 +66,11 @@ def _size_class(chunks: int) -> int:
     """
     shift = max(chunks.bit_length() - 4, 0)
     return max(-(-chunks >> shift) << shift, 1)
+
+
+def _class_length(count: int, chunk: int) -> int:
+    """``count`` entries rounded up to whole ``chunk``s of a size class."""
+    return _size_class(-(-count // chunk)) * chunk
 
 
 def _check_entries(count: int) -> None:
@@ -201,7 +215,7 @@ def _padded(count: int, fill: int, chunk: int) -> np.ndarray:
         ValueError: See :func:`_check_entries`.
     """
     _check_entries(count)
-    return np.full(_size_class(-(-count // chunk)) * chunk, fill, dtype=np.int32)
+    return np.full(_class_length(count, chunk), fill, dtype=np.int32)
 
 
 @functools.partial(jax.jit, static_argnames="kmax")
@@ -225,9 +239,14 @@ def _entry_factors(
     return jax.lax.map(one, (target, source, group))
 
 
+@functools.partial(jax.jit, static_argnames="kmax")
+def _nonzero_mask(t, s, g, z, c, states, kmax):
+    """:func:`_entry_factors` ``!= 0`` in one program: only the bool mask is materialized."""
+    return _entry_factors(t, s, g, z, c, states, kmax) != 0
+
+
 def _nonzero_pairs(
     pairs: dict[int, tuple[np.ndarray, np.ndarray]],
-    groups: range,
     z: jax.Array,
     c: jax.Array,
     states_u: StateList,
@@ -236,35 +255,38 @@ def _nonzero_pairs(
 ) -> dict[int, tuple[np.ndarray, np.ndarray]]:
     """``pairs`` without its exactly-zero-factor entries, so :func:`_check_entries` counts the stored ones.
 
-    Groups are batched to about ``_FILTER_CHUNKS * chunk`` entries per call, each batch padded to its own
-    size class: one full chunk per group made a small build ~10x slower. Only a bool mask comes back.
+    XX+YY hops cancel on aligned spins: 86% of spinchain's ``type1`` pairs, 32% of ``type2``'s
+    (``poc/sparse/prune.md``). Groups are batched to about ``_FILTER_CHUNKS * chunk`` entries per call, each
+    padded to its own size class: a full chunk per group made a small build ~10x slower. The check reads
+    the unfiltered ``pairs``, so it vouches for this filter.
     """
     size, batches, held = states_u.shape[0], [[]], 0
-    for grp in groups:
-        if batches[-1] and held + len(pairs[grp][0]) > _FILTER_CHUNKS * chunk:
+    for grp, (i, _) in pairs.items():
+        if batches[-1] and held + len(i) > _FILTER_CHUNKS * chunk:
             batches.append([])
             held = 0
         batches[-1].append(grp)
-        held += len(pairs[grp][0])
+        held += len(i)
+
+    def fit(count):
+        return min(chunk, _size_class(count))
+
+    def alloc(count):  # _sparse_operator's padding, unguarded: these are the searched counts
+        return [
+            np.full(_class_length(count, fit(count)), f, np.int32) for f in (size - 1, size - 1, 0)
+        ]
+
     masks = []
     for batch in filter(None, batches):
-        sizes = [len(pairs[g][0]) for g in batch]
-        count = sum(sizes)
-        width = min(chunk, _size_class(count))
-        pad = _size_class(-(-count // width)) * width - count
-        t, s = (
-            np.concatenate([*(pairs[g][k] for g in batch), np.full(pad, size - 1, np.int32)])
-            for k in (0, 1)
-        )
-        g = np.repeat(np.asarray(batch + [0], np.int32), sizes + [pad])
-        chunks = (jnp.asarray(a.reshape(-1, width)) for a in (t, s, g))
-        masks.append(
-            (batch, sizes, _entry_factors(*chunks, z, c, states_u, kmax).ravel()[:count] != 0)
-        )
+        *flat, sizes = _flat_pairs(pairs, batch, alloc)
+        width = fit(sum(sizes))
+        chunks = (jnp.asarray(a.reshape(-1, width)) for a in flat)
+        masks.append((batch, sizes, _nonzero_mask(*chunks, z, c, states_u, kmax)))
     out = {}
     for batch, sizes, mask in masks:
-        for grp, keep in zip(batch, np.split(np.asarray(mask), np.cumsum(sizes)[:-1]), strict=True):
-            out[grp] = pairs[grp][0][keep], pairs[grp][1][keep]
+        keep = np.asarray(mask).ravel()[: sum(sizes)]
+        for grp, k in zip(batch, np.split(keep, np.cumsum(sizes)[:-1]), strict=True):
+            out[grp] = pairs[grp][0][k], pairs[grp][1][k]
     return out
 
 
@@ -273,16 +295,14 @@ def _drop_zeros(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """``(t, s, d)`` without the entries whose factor is exactly zero, order kept, re-padded to a size class.
 
-    :func:`_nonzero_pairs` has dropped the searched zeros already (XX+YY hops cancel on aligned spins: 86% of
-    ``type1``'s pairs, ``poc/sparse/prune.md``); this drops the padding and any factor the post-sort pass
-    finds zero. The check reads the unfiltered ``pairs``, so it vouches for both filters.
+    :func:`_nonzero_pairs` has dropped the searched zeros, so what this drops is the padding.
     ``devices`` splits them into that many contiguous slices, sizes within one (``markdown/pairs-mesh-proposal.md`` §4.1).
     """
     count = int(jnp.count_nonzero(d))
     per = count if devices is None else -(-count // devices)
     if devices is not None:
         chunk = min(chunk, _size_class(per))
-    length = _size_class(-(-per // chunk)) * chunk
+    length = _class_length(per, chunk)
     return _compact(t, s, d, count, length, chunk, size, devices)
 
 
@@ -342,7 +362,7 @@ def _sparse_operator(
     def alloc(count):  # i, j, group
         return [_padded(count, f, chunk) for f in (size - 1, size - 1, 0)]
 
-    nonzero = _nonzero_pairs(pairs, groups, z, c, states_u, kmax, chunk)
+    nonzero = _nonzero_pairs(pairs, z, c, states_u, kmax, chunk)
     t, s, g = (a.reshape(-1, chunk) for a in _pairs_sorted_on_device(nonzero, groups, alloc))
     factors = _entry_factors(t, s, g, z, c, states_u, kmax)
     if mesh is None or mesh.empty:

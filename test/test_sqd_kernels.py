@@ -4,6 +4,7 @@ and the matvec kernels. Organized by defect, like ``test_sqd.py``.
 
 import dataclasses
 import warnings
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -801,6 +802,14 @@ def sparse_fixture(kind, rng):
     return strings, rng.normal(size=len(strings)), states[:20]
 
 
+def aligned_hops():
+    """``(h, states)``: a 4-site XX+YY+ZZ chain on its full basis, 24 searched pairs of which 12 are nonzero."""
+    strings = ["ZZII", "IZZI", "XXII", "YYII", "IXXI", "IYYI", "IIXX", "IIYY"]
+    coeffs = [0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    states = np.array([[(k >> q) & 1 for q in range(4)] for k in range(16)], np.uint8)
+    return PauliSumXZ.from_paulisum((strings, coeffs)), states
+
+
 def sparse_operator_of(h, states, states_size):
     """``(states_u, operator)`` for unpacked ``states``, through :func:`sqd`'s own pipeline."""
     states_u = uniquify_states(_pad_states(pack_padded(states), states_size), states_size)
@@ -916,10 +925,7 @@ class TestSparseKernels:
 
         Without :func:`_nonzero_pairs` this fixture stores 24 entries for ``hproj``'s 12 nonzero ones.
         """
-        strings = ["ZZII", "IZZI", "XXII", "YYII", "IXXI", "IYYI", "IIXX", "IIYY"]
-        coeffs = [0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
-        states = np.array([[(k >> q) & 1 for q in range(4)] for k in range(16)], np.uint8)
-        h = PauliSumXZ.from_paulisum((strings, coeffs))
+        h, states = aligned_hops()
         states_u, operator = sparse_operator_of(h, states, 16)
         stored = int(np.count_nonzero(np.asarray(operator[1]) != np.asarray(operator[2])))
         dense = hproj(h, states).toarray()
@@ -945,10 +951,7 @@ class TestSparseKernels:
         """The int32 guard counts entries after the zero drop: it once counted 24 here, raising on 12 stored."""
         import rqutils.sqd._sparse as sparse_module
 
-        strings = ["ZZII", "IZZI", "XXII", "YYII", "IXXI", "IYYI", "IIXX", "IIYY"]
-        coeffs = [0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
-        states = np.array([[(k >> q) & 1 for q in range(4)] for k in range(16)], np.uint8)
-        h = PauliSumXZ.from_paulisum((strings, coeffs))
+        h, states = aligned_hops()
         monkeypatch.setattr(sparse_module, "_MAX_STATES", 12)
         sparse_operator_of(h, states, 16)
         monkeypatch.setattr(sparse_module, "_MAX_STATES", 11)
@@ -966,17 +969,11 @@ class TestSparseKernels:
         strings, coeffs, states = sparse_fixture("mixed", rng)
         h = PauliSumXZ.from_paulisum((strings, coeffs.tolist()))
         states_u, whole = sparse_operator_of(h, states, 32)
-        calls = []
+        calls = mock.Mock(wraps=sparse_module._nonzero_mask)
         monkeypatch.setattr(sparse_module, "_FILTER_CHUNKS", 0)
-        monkeypatch.setattr(
-            sparse_module,
-            "_entry_factors",
-            lambda *a, f=sparse_module._entry_factors: calls.append(1) or f(*a),
-        )
+        monkeypatch.setattr(sparse_module, "_nonzero_mask", calls)
         _, split = sparse_operator_of(h, states, 32)
-        assert len(calls) == h.x.shape[0] - int(h.identity_first) + 1, (
-            "one per group, then the build"
-        )
+        assert calls.call_count == h.x.shape[0] - int(h.identity_first), "one batch per group"
         assert all(
             np.array_equal(np.asarray(a), np.asarray(b)) for a, b in zip(whole, split, strict=True)
         )

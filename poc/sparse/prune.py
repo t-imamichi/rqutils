@@ -113,8 +113,7 @@ RUN = {"all": sm._run_sparse, "nonzero": sm._run_sparse, "codes": run_codes}
 
 def build(h, states_u, pairs, arm):
     sm._drop_zeros = ARMS[arm]  # ty: ignore[invalid-assignment]
-    if arm == "all":  # the zeros are dropped before _drop_zeros too, so bypass both
-        sm._nonzero_pairs = lambda pairs, *_: pairs  # ty: ignore[invalid-assignment]
+    sm._nonzero_pairs = (lambda p, *_: p) if arm == "all" else library_filter  # ty: ignore[invalid-assignment]
     try:
         t0 = time.perf_counter()
         operator = sm._sparse_operator(h, states_u, pairs)

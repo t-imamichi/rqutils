@@ -343,8 +343,8 @@ scatter would split the whole carry every scan step, 2.5–17.9× per iteration.
 `indices_are_sorted`: it slows a GPU scatter 2–3× and buys a CPU nothing (`poc/sparse/tune.md`).
 `"pairs"`' entry count depends on the data, so `sqd()` builds it **host-side before the jitted solve**
 (in `2^19`-entry chunks on a GPU, `_GPU_PAIRS_CHUNK`, else `2^15`, its sort by `i` done on the device),
-rounding the chunk count to `m·2^k` (8 ≤ m < 16) so the solve recompiles per size class. Entries with an exactly-zero factor are dropped before the sort (`_nonzero_pairs`, so the int32 entry guard counts
-stored entries; XX+YY hops cancel on aligned spins, 86% of `type1`'s pairs), so the check must keep reading the unfiltered `pairs`. It is
+rounding the chunk count to `m·2^k` (8 ≤ m < 16) so the solve recompiles per size class. Entries with an exactly-zero factor are dropped before the sort (`_nonzero_pairs`), so the int32 entry guard
+counts stored entries; XX+YY hops cancel on aligned spins, 86% of `type1`'s pairs. The check must keep reading the unfiltered `pairs`. It is
 `sqd`-only (`run_sqd` and `apply_h` reject it), **term-parallel under a mesh** (`_sparse_operator(..., mesh)`, applied by `_apply_pairs_mesh`: one
 contiguous slice of the flat entries per device, balanced to one entry, one all-gather and one reduce-scatter per matvec; every process still builds the
 whole host operator, so multi-process is unrun), and its

@@ -26,7 +26,7 @@ Measured here as `_drop_zeros` after `_entry_factors`, on the sorted chunks: kee
 Since 2026-12-09 the zeros go earlier, in `_nonzero_pairs`: each group's factors are computed before the
 cross-group sort, so the int32 entry guard counts stored entries, not searched ones, and the sort sees
 only those. `_drop_zeros` still compacts, dropping the padding. The build's operator is bit-identical to
-the version measured here (n=60, `type1`/`type2`, `2^12`–`2^21`), and its warm time 0.62–1.19× that
+the version measured here (n=60, `type1`/`type2`, `2^12`–`2^21`), and its warm time 0.61–1.16× that
 version's. That comparison is `/tmp`-only, not a committed script. The residual check keeps reading the
 unfiltered `pairs`, so it vouches for both filters rather than sharing them.
 
