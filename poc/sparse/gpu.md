@@ -274,8 +274,10 @@ So `"tables"` is behind on one device of either kind, and behind `"indices"` on 
 remaining setting is a **CPU mesh**, inferred from these single-device numbers and unmeasured. This is
 why `markdown/parity-codes-proposal.md` dropped coded `"tables"`.
 
-`"indices"` stays the library default: `"pairs"` is single-device and raises under a mesh, and switching
-the default by setting is a separate decision.
+`"indices"` stays the library default, for generality rather than speed. The reason first given here,
+that `"pairs"` raised under a mesh, is retracted: it runs term-parallel under one since `ef3e2ce`. What
+remains is that its memory win needs a low hit rate (`poc/sparse/pairs.md` §5), its data-dependent size
+makes it `sqd`-only, and multi-process `"pairs"` is unrun. Switching the default is a separate decision.
 
 ## 10. Open
 
