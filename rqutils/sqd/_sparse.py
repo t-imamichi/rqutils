@@ -223,6 +223,29 @@ def _entry_factors(
     return jax.lax.map(one, (target, source, group))
 
 
+def _nonzero_pairs(
+    pairs: dict[int, tuple[np.ndarray, np.ndarray]],
+    groups: range,
+    z: jax.Array,
+    c: jax.Array,
+    states_u: StateList,
+    kmax: int,
+    chunk: int,
+) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+    """``pairs`` without its exactly-zero-factor entries, a group at a time, so :func:`_check_entries` counts the stored ones."""
+    size, out = states_u.shape[0], {}
+    for grp in groups:
+        i, j = pairs[grp]
+        length = _size_class(-(-len(i) // chunk)) * chunk  # size classes bound the recompiles
+        t, s = (np.pad(a, (0, length - len(a)), constant_values=size - 1) for a in (i, j))
+        g = np.full(length, grp, np.int32)
+        chunks = (jnp.asarray(a.reshape(-1, chunk)) for a in (t, s, g))
+        d = _entry_factors(*chunks, z, c, states_u, kmax)
+        keep = np.asarray(d).ravel()[: len(i)] != 0
+        out[grp] = i[keep], j[keep]
+    return out
+
+
 def _drop_zeros(
     t: jax.Array, s: jax.Array, d: jax.Array, chunk: int, size: int, devices: int | None = None
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -296,7 +319,8 @@ def _sparse_operator(
     def alloc(count):  # i, j, group
         return [_padded(count, f, chunk) for f in (size - 1, size - 1, 0)]
 
-    t, s, g = (a.reshape(-1, chunk) for a in _pairs_sorted_on_device(pairs, groups, alloc))
+    nonzero = _nonzero_pairs(pairs, groups, z, c, states_u, kmax, chunk)
+    t, s, g = (a.reshape(-1, chunk) for a in _pairs_sorted_on_device(nonzero, groups, alloc))
     factors = _entry_factors(t, s, g, z, c, states_u, kmax)
     if mesh is None or mesh.empty:
         return d0, *_drop_zeros(t, s, factors, chunk, size)

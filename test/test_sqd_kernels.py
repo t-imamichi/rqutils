@@ -1186,3 +1186,17 @@ class TestPairsOrder:
         assert sorted(zip(i[real].tolist(), j[real].tolist())) == sorted(
             zip(gi.tolist(), gj.tolist())
         )
+    def test_entry_count_guard_counts_stored_entries(self, monkeypatch):
+        """The int32 guard counts entries after the zero drop: it once counted 24 here, raising on 12 stored."""
+        import rqutils.sqd._sparse as sparse_module
+
+        strings = ["ZZII", "IZZI", "XXII", "YYII", "IXXI", "IYYI", "IIXX", "IIYY"]
+        coeffs = [0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        states = np.array([[(k >> q) & 1 for q in range(4)] for k in range(16)], np.uint8)
+        h = PauliSumXZ.from_paulisum((strings, coeffs))
+        monkeypatch.setattr(sparse_module, "_MAX_STATES", 12)
+        sparse_operator_of(h, states, 16)
+        monkeypatch.setattr(sparse_module, "_MAX_STATES", 11)
+        with pytest.raises(ValueError, match="12 entries"):
+            sparse_operator_of(h, states, 16)
+
