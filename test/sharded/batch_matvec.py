@@ -49,7 +49,7 @@ def loop_gathers(text):
     """All-gathers in the busiest ``while`` body, i.e. one ``ground_locg`` iteration."""
     counts = [0]
     for name in set(re.findall(r"while\(.*?body=(%?[\w.\-]+)", text)):
-        start = re.search(rf"^{re.escape(name)} .*\{{$", text, re.MULTILINE).start()
+        start = re.search(rf"^{re.escape(name)} .*\{{$", text, re.MULTILINE).start()  # ty: ignore[missing-union-attribute]
         counts.append(
             len(re.findall(r" all-gather(?:-start)?\(", text[start : text.index("\n}", start)]))
         )

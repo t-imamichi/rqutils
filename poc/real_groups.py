@@ -101,8 +101,8 @@ def main():
             "times": times,
             "iterations": list(ITERATIONS),
             "eigval": eigval,
-            "args_B_per_slot": memory.argument_size_in_bytes / size,
-            "temp_B_per_slot": memory.temp_size_in_bytes / size,
+            "args_B_per_slot": memory.argument_size_in_bytes / size,  # ty: ignore[missing-union-attribute]
+            "temp_B_per_slot": memory.temp_size_in_bytes / size,  # ty: ignore[missing-union-attribute]
         }
     print(json.dumps(out))
 

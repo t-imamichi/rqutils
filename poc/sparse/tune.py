@@ -341,7 +341,7 @@ for log2 in options.log2_sizes:
         matvec = jax.jit(kernel)
         calls[key] = [functools.partial(solve, h, states_u, operator, size, False, arm)]
         calls[key] += [functools.partial(matvec, vec, *operator) for vec in vecs]
-        temp = matvec.lower(vecs[1], *operator).compile().memory_analysis().temp_size_in_bytes
+        temp = matvec.lower(vecs[1], *operator).compile().memory_analysis().temp_size_in_bytes  # ty: ignore[missing-union-attribute]
         # A 1-D set is one unscanned group (unique-exact); a 2-D one scans its leading axis.
         steps = sum(a.shape[0] if a.ndim == 2 else 1 for a in operator[1::3])
         info[key] = (sum(a.nbytes for a in operator) / 2**20, temp / 2**20, steps)

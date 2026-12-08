@@ -17,10 +17,11 @@ planted error.
 | `not-iterable` | **removed** | 7 → 0 (one real defect) |
 | `invalid-assignment` | **removed** | 19 → 1 → per-line ignore on a read-only-property test |
 | `not-subscriptable` | **removed** | 0 — dead config |
-| `unresolved-attribute` | kept | 12 total, 8 in `rqutils/` |
+| `unresolved-attribute` | kept, as `missing-attribute` | 12 total, 8 in `rqutils/` |
+| `missing-union-attribute` | **not ignored** | split from the above by ty 1.3 (2026-12-09): 24 → 0 (2 fixed, 19 per-line ignores) |
 | `no-matching-overload` | kept | 27 total, 6 in `rqutils/` |
 | `invalid-argument-type` | kept | 47 total, 16 in `rqutils/` |
-| `invalid-return-type` | kept | 5, all in `rqutils/` |
+| `invalid-return-type` | kept, as `invalid-explicit-return` | 5, all in `rqutils/` |
 
 **Four real defects were hiding behind those ignores**, which is the argument against blanket
 suppression:
@@ -85,7 +86,7 @@ caller can pass `jax.numpy`. Two of these already carry per-line ignores. Wideni
 - `sqd.py:1410`'s `.at[...]` on an `NDArray`-declared value that is a `jax.Array` at runtime — an
   annotation that is simply too narrow for what the function accepts.
 
-Class C is where the next pass should go. It will not retire `unresolved-attribute` on its own, because
+Class C is where the next pass should go. It will not retire `unresolved-attribute` (`missing-attribute` since ty 1.3) on its own, because
 Classes A and B share that rule.
 
 ## 4. Two suggestions beyond the ignore list

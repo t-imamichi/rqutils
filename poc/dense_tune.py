@@ -239,7 +239,7 @@ for log2 in options.log2_sizes:
                     functools.partial(apply_parts, matvec=matvec, unroll=unroll, kmax=prep[1])
                 )
             calls[arm] = [solve] + [functools.partial(mv, vec, *args) for vec in vecs]
-            temp[arm] = mv.lower(vecs[1], *args).compile().memory_analysis().temp_size_in_bytes
+            temp[arm] = mv.lower(vecs[1], *args).compile().memory_analysis().temp_size_in_bytes  # ty: ignore[missing-union-attribute]
             for call in calls[arm]:
                 call()  # compile
         assert len(set(traced.values())) == len(arms), "two arms traced the same solve"

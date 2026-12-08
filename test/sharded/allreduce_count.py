@@ -22,7 +22,7 @@ def matvec(vec, diag, off):
 def while_body(text):
     """The HLO of the single ``while_loop``'s body computation: one steady-state iteration."""
     (name,) = set(re.findall(r"while\(.*?body=(%?[\w.\-]+)", text))
-    start = re.search(rf"^{re.escape(name)} .*\{{$", text, re.MULTILINE).start()
+    start = re.search(rf"^{re.escape(name)} .*\{{$", text, re.MULTILINE).start()  # ty: ignore[missing-union-attribute]
     return text[start : text.index("\n}", start)]
 
 

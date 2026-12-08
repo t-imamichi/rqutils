@@ -276,7 +276,7 @@ class TestDocumentedLimits:
         sparse = pg.paulis(3, sparse=True)
         assert len(sparse) == 9
         for index, (dense_matrix, sparse_matrix) in enumerate(zip(dense, sparse)):
-            assert np.allclose(sparse_matrix.toarray(), dense_matrix), f"lambda_{index}"
+            assert np.allclose(sparse_matrix.toarray(), dense_matrix), f"lambda_{index}"  # ty: ignore[missing-union-attribute]
 
 
 class TestSparseCacheImmutability:
@@ -353,7 +353,7 @@ class TestSparseCacheImmutability:
         sparse = pg.pauli_matrices(dim, sparse=True)
         dense = np.asarray(pg.pauli_matrices(dim, sparse=False))
         for isparse, idense in zip(sparse, dense, strict=True):
-            assert np.abs(isparse.toarray() - idense).max() == 0.0
+            assert np.abs(isparse.toarray() - idense).max() == 0.0  # ty: ignore[missing-union-attribute]
 
     def test_the_dense_path_was_already_protected(self):
         """Pinned for contrast -- the asymmetry is what made the sparse gap easy to miss."""

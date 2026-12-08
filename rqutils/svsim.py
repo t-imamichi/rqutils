@@ -131,7 +131,7 @@ def do_svsim(
     # A separate name rather than rebinding `initial_state`: the parameter is declared as the int index
     # *or* the vector, and reassigning the vector onto it makes the declared type wrong from here down.
     state_vector = initial_state
-    if len(initial_state.shape) == 0:
+    if len(initial_state.shape) == 0:  # ty: ignore[missing-union-attribute]
         one_hot_indices = jnp.arange(dim, dtype=np.int64, out_sharding=out_sharding)
         state_vector = (one_hot_indices == initial_state).astype(np.complex128)
 
@@ -177,12 +177,13 @@ def to_circuitxz(circuit: CircuitInput) -> CircuitXZ:
     num_qubits = None
 
     if HAS_QISKIT and isinstance(circuit, QuantumCircuit):
+        qreg = circuit.qregs[0]  # bound here: a closure loses the isinstance narrowing
 
         def qidx(qubits):
             if isinstance(qubits, tuple):
-                return np.array(list(map(circuit.qregs[0].index, qubits)))
+                return np.array(list(map(qreg.index, qubits)))
             else:
-                return np.array([circuit.qregs[0].index(qubits)])
+                return np.array([qreg.index(qubits)])
 
         gate_specs = []
         for datum in circuit.data:

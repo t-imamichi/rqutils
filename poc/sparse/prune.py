@@ -167,7 +167,7 @@ for pattern in options.patterns:
             diff = float(r.eigval) - float(ref.eigval)
             assert abs(diff) <= 1e-12, f"{arm} differs from all: {r.eigval} against {ref.eigval}"
             temp = (
-                RUN[arm]
+                RUN[arm]  # ty: ignore[missing-union-attribute]
                 .lower(h, states_u, op, size, True)
                 .compile()
                 .memory_analysis()

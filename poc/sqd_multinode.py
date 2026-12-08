@@ -258,11 +258,11 @@ def peak_temp_bytes(hamiltonian, states, mesh=None) -> int | None:
     try:
         if mesh is None:
             return int(
-                fn.lower(hamiltonian, states_p).compile().memory_analysis().temp_size_in_bytes
+                fn.lower(hamiltonian, states_p).compile().memory_analysis().temp_size_in_bytes  # ty: ignore[missing-union-attribute]
             )
         with jax.sharding.set_mesh(mesh):
             return int(
-                fn.lower(hamiltonian, states_p).compile().memory_analysis().temp_size_in_bytes
+                fn.lower(hamiltonian, states_p).compile().memory_analysis().temp_size_in_bytes  # ty: ignore[missing-union-attribute]
             )
     except AttributeError, RuntimeError, NotImplementedError:
         # Some backends expose no memory_analysis; absent is not zero, so say so with None.

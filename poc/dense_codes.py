@@ -170,7 +170,7 @@ for pattern in options.patterns:
             "ref": run_sqd.lower(h, states_p, size, False, matvec).compile(),
             arm: codes_solve.lower(h, states_p, size).compile(),
         }
-        temp = {k: v.memory_analysis().temp_size_in_bytes for k, v in temp.items()}
+        temp = {k: v.memory_analysis().temp_size_in_bytes for k, v in temp.items()}  # ty: ignore[missing-union-attribute]
         slots = num_groups * size
         op = {
             k: operator_bytes(a, states_u.shape) / slots

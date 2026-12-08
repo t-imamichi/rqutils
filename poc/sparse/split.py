@@ -143,7 +143,7 @@ for log2 in options.log2_sizes:
             calls[kind] = [functools.partial(solve, h, states_u, operator, size, False, arm)]
             calls[kind] += [functools.partial(matvec, vec, *operator) for vec in vecs]
             compiled = matvec.lower(vecs[1], *operator).compile()
-            temp[kind] = compiled.memory_analysis().temp_size_in_bytes / 2**20
+            temp[kind] = compiled.memory_analysis().temp_size_in_bytes / 2**20  # ty: ignore[missing-union-attribute]
             for call in calls[kind]:
                 call()  # compile
             products[kind] = np.asarray(calls[kind][2]())

@@ -292,7 +292,7 @@ def check_scaling(sizes=None, num_qubits=24):
     ns = np.array([r[0] for r in rows], dtype=float)
     alphas = {}
     for name, idx in [("legacy sort", 1), ("searchsorted", 2)]:
-        ts = np.array([r[idx].min_s for r in rows])
+        ts = np.array([r[idx].min_s for r in rows])  # ty: ignore[missing-union-attribute]
         alphas[name] = np.polyfit(np.log(ns), np.log(ts), 1)[0]
         print(f"  {name:<14s} alpha = {alphas[name]:.2f}  (cost ~ N^alpha)")
 

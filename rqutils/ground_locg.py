@@ -825,7 +825,7 @@ def _ground_locg_callable(
     log_level: int = logging.WARNING,
     batch_matvec: bool = False,
 ):
-    if jnp.issubdtype(xinit.dtype, jnp.integer):
+    if jnp.issubdtype(xinit.dtype, jnp.integer):  # ty: ignore[missing-union-attribute]
         if vspace is None:
             # Without this, the subscripts below raise an opaque "NoneType is not subscriptable".
             raise ValueError(
@@ -836,7 +836,7 @@ def _ground_locg_callable(
         if not (mesh := get_abstract_mesh()).empty:
             sharding = PartitionSpec(mesh.axis_names)
         xinit = (
-            jax.lax.broadcasted_iota(xinit.dtype, (vspace[0],), 0, out_sharding=sharding) == xinit
+            jax.lax.broadcasted_iota(xinit.dtype, (vspace[0],), 0, out_sharding=sharding) == xinit  # ty: ignore[missing-union-attribute]
         ).astype(vspace[1])
 
     if log_level <= logging.DEBUG:

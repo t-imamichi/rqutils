@@ -768,7 +768,7 @@ class TestRealGroupSplit:
         size = 4096
         states_p = _pad_states(split.pack_states(states), size)
         temp = [
-            run_sqd.lower(h, states_p, size, False, matvec=Matvec.TABLES)
+            run_sqd.lower(h, states_p, size, False, matvec=Matvec.TABLES)  # ty: ignore[missing-union-attribute]
             .compile()
             .memory_analysis()
             .temp_size_in_bytes

@@ -165,5 +165,5 @@ for N in (400_000, 1_600_000, 3_200_000):
         g = g[~np.all(g == int(SENT), axis=1)]
         ok = np.array_equal(unpack(g), ref) and int(nov) == 0
         txt = rp_sort.lower(Wj, bj, cap).compile().as_text()
-        col = txt.count("all-gather") + txt.count("all-reduce") + txt.count("collective-permute")
+        col = txt.count("all-gather") + txt.count("all-reduce") + txt.count("collective-permute")  # ty: ignore[missing-union-attribute]
         print(f"{NT:>9} {ti * 1e3:>9.1f}m {tr * 1e3:>10.1f}m {ti / tr:>6.2f}x {col:>11} {ok}")
