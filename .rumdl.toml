@@ -1,7 +1,5 @@
 [global]
-line-length = 100
-disable = ["MD013", "MD014"]
-exclude = ["truncated-arnoldi"]  # a separate repo cloned here
+disable = ["MD013"]
 
 [MD033]
 # Collapsible sections in the request memos.
