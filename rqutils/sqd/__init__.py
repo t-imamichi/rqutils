@@ -125,7 +125,8 @@ cheaper option in memory too.
 The other dense storage combinations are dominated on both memory and time (``NOTES.md``), as were
 two other sparse layouts, ``"csr"`` and ``"ell"``, removed for ``Matvec.PAIRS`` (``poc/sparse/tune.md``,
 section 3). ``Matvec.PAIRS`` stores only the transitions that land inside the subspace, where the source
-indices mostly hold the ``-1`` absent marker; :func:`sqd` builds it host-side before the solve, and
+indices mostly hold the ``-1`` absent marker, and drops those whose factor is exactly zero (XX+YY hops
+cancel on aligned spins, 86% of one XXZ chain's pairs); :func:`sqd` builds it host-side before the solve, and
 ``poc/sparse/pairs.md`` has the measurements. Under a mesh it runs term-parallel, each device a contiguous
 slice of the entries, with one all-gather and one reduce-scatter per matvec (``markdown/pairs-mesh-proposal.md``,
 section 4.1).
@@ -163,6 +164,9 @@ are int32, and :func:`uniquify_states`' sort runs on a single device over at mos
 elements (:func:`get_xsource` is a binary search and does not contribute). GPU memory, at most
 O(100)GB per device as of mid-2026, sets a comparable limit (``NOTES.md``, "The ``N ≤ 2^31 - 1``
 ceiling").
+
+``Matvec.PAIRS`` has a second int32 ceiling, :math:`2^{31} - 1` stored entries, counted after the exact
+zeros are dropped and over the whole operator even under a mesh. Past it, use ``Matvec.INDICES``.
 
 When the source indices are cached, the state list :math:`S` is also sharded once they are computed.
 

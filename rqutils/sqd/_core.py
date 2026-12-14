@@ -238,7 +238,8 @@ def sqd(
             **while** ``rtol`` is zero; or if ``rtol`` is at least 0.5, where any vector would report
             convergence.
 
-            If a sparse ``matvec``'s operator reaches :math:`2^{31}` entries.
+            If ``Matvec.PAIRS`` would store :math:`2^{31}` or more entries, counted after the
+            exactly-zero ones are dropped.
         TypeError: If ``matvec`` is not a :class:`Matvec` member, a plain string included; if
             ``prefilter`` is neither None nor a ``(degree, cycles)`` pair of ints; or if ``atol`` is
             not a real number, or ``rtol`` neither None nor one.
