@@ -597,8 +597,8 @@ you document.
 
 ## Known rough edges
 
-Downstream-visible breaks and hard limits. There is no CHANGELOG; if one is added, all of these belong
-in it.
+Downstream-visible breaks and hard limits. `CHANGELOG.md` carries each of these too (one line, under
+"Known breaks carried from earlier releases"); add a new one to both.
 
 - **`paulis(dim)`** for multiple subsystems uses `np.einsum` with 3 letters per subsystem, capping at ~17
   subsystems. `sparse=True` for products raises `NotImplementedError`.
