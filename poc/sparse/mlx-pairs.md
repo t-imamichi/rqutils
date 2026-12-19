@@ -8,7 +8,7 @@
 in `/tmp`, uncommitted. Every GPU number is the user's run from their own terminal: §4 at `d931f01`, §6 at
 `dff0f61` (which did not reproduce §4, after which the timing loop changed), §7 two runs at `d3e3fe2`, §9 at
 `70f39cf`, §11 at `b994af9`, §12 at `92f064d` and `b1e2696`, §13 at `17f661b`, §15's GPU table after `a756c19`, §16 after
-`2cf1be7`. §17 is this session's CPU measurement.
+`2cf1be7`. §17 and §18 are this session's CPU measurements.
 
 ## The question
 
@@ -672,6 +672,34 @@ cannot, and returning the kernel's buffer uncopied (§12's `reuse`) only moved t
 XLA's CPU buffers meet Metal's no-copy requirement (page alignment for `newBufferWithBytesNoCopy`) is
 unchecked, and it decides whether this works at all.
 
+## 18. `jax.ffi` on XLA's own buffers: the precondition holds
+
+`poc/sparse/metal_ffi.py` builds `metal_ffi/metal_ffi.mm`, an XLA FFI handler, with the command-line tools'
+`clang++` and registers it as a CPU target. Inside `jax.jit` the handler receives XLA's input and output
+buffers. It wraps them with `newBufferWithBytesNoCopy`, in place, and runs a stand-in kernel that negates
+each float64 by flipping its sign bit, which is exact and checkable bit for bit. MLX is not involved. The
+arms are `nocopy` (in place), `copy` (through fresh Metal buffers, as the MLX path does), `probe` (the FFI
+call copying input to output on the CPU, no GPU), `callback` (`jax.pure_callback` identity) and `cpu` (`-x`
+in XLA).
+
+Measured in this session, which has no Metal device: the library builds and registers, and the two Metal
+arms fail with the handler's own message rather than a crash. **Every buffer XLA passed the FFI call was
+page-aligned** (16 KiB): input and output, widths 1 and 2, from `2^12` to `2^24` values, and for an odd size
+too. A solve's vectors are always whole pages, since `states_size` rounds `N` up to a power of two (16·N
+bytes is a multiple of 16 KiB once N ≥ 1024). The handler refuses a no-copy call that is not, rather than
+assume anything past the allocation. Median ms:
+
+| width, N | `probe` (FFI + one copy) | `callback` | `cpu` |
+| --- | --- | --- | --- |
+| 1, `2^20` | 0.323 | 0.827 | 0.237 |
+| 2, `2^20` | 0.533 | 1.425 | 0.503 |
+| 1, `2^24` | 4.592 | 9.525 | 2.088 |
+| 2, `2^24` | 8.494 | 19.080 | 3.952 |
+
+The FFI dispatch with one copy already costs half the `pure_callback` round trip, before the copy is
+removed. Whether Metal accepts XLA's memory as no-copy buffers, and what `nocopy` then costs, are the GPU
+run's question: `metal_ffi.py` at its defaults.
+
 ## What it means
 
 **With its matvec on this Apple GPU, an `sqd` solve's solve stage is 4.0–5.5× the library's CPU `"pairs"` on
@@ -694,7 +722,8 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 ## Open
 
 1. **The hybrid's host traffic on `type1`**: 14.1 of 39.6 s at `2^24` (§17). A `jax.ffi` call giving the
-   kernel XLA's own buffers would remove it, if their alignment allows a no-copy Metal buffer; unchecked.
+   kernel XLA's own buffers would remove it. Those buffers are page-aligned (§18); whether Metal takes them
+   as no-copy buffers awaits the GPU run, and the matvec is not yet rebuilt on it.
 2. **`rest`, now the largest stage** (§11). §15 measured the vector operations: float64 emulated on the GPU
    is 2.95–3.79× JAX's CPU at `2^24` and 1.3–1.8× at `2^22`, which bounds a port at about 2.7× `pairs` on
    `type1` `2^24`. Building one is the second solver implementation CLAUDE.md warns against, and pays
@@ -755,5 +784,16 @@ arm is selected.
 | `--dot-threads` | 32768 | first-pass threads of the dot: a multiple of 256, with `N / it · 256 ≤ 2^18` |
 | `--rounds`, `--warmup`, `--inner` | 25, 3, 5 | as `mlx_pairs.py` |
 
-All three scripts load the kernels from `poc/sparse/mlx_fixed.py`. A solve that fails `_checked_eigval` is
+`poc/sparse/metal_ffi.py` (§18), checked against its argparse:
+
+| flag | default | meaning |
+| --- | --- | --- |
+| `--log2-sizes` | `20 22 24` | values per column; one extra run at the first size plus one, which is not whole pages |
+| `--widths` | `1 2` | columns per call |
+| `--rounds`, `--warmup`, `--inner` | 25, 3, 5 | as `mlx_pairs.py` |
+
+It builds its library into the temp directory, keyed by a hash of `metal_ffi/metal_ffi.mm` and jaxlib's FFI
+headers' path, so editing the source rebuilds it.
+
+The three MLX scripts load the kernels from `poc/sparse/mlx_fixed.py`. A solve that fails `_checked_eigval` is
 reported as `FAILED` with the error's first sentence, and the remaining arms still run.
