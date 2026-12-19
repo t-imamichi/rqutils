@@ -6,7 +6,7 @@
 (`MTLCopyAllDevices()` returned none), so §1–§3, §5, §8, §10 and §12's MLX checks ran against a numpy stand-in kept
 in `/tmp`, uncommitted. Every GPU number is the user's run from their own terminal: §4 at `d931f01`, §6 at
 `dff0f61` (which did not reproduce §4, after which the timing loop changed), §7 two runs at `d3e3fe2`, §9 at
-`70f39cf`, §11 at `b994af9`.
+`70f39cf`, §11 at `b994af9`, §12 at `92f064d`.
 
 ## The question
 
@@ -396,10 +396,29 @@ min 2.39 against median 4.14 ns/state, 3 of 25 paired wins), at a size where a c
 width-1 launches plus one per iteration, and one width-2 launch per iteration**. That's the prefilter's
 single columns, the seed steps, and `body()`'s third matvec, against the batched pair. At §11's `type2`
 `2^21` (147 iterations) that is 216 width-1 and 147 width-2 launches, whose 216 + 294 = 510 columns are §11's
-measured total. A launch reads every entry's index and factor once whatever its width, so a width-1 launch
-costs more than half a width-2 one. If it cost as much, 363 launches at 5.94 ms would be 2.16 s, leaving
-1.13× of the 1.6× gap for buffer allocation or anything else. `mlx_pairs.py`'s `mlxkdev1` times the width-1
-launch alone.
+measured total.
+
+**The mix explains little of the gap.** The user's `mlx_pairs.py --arms jax64 mlxkdev mlxkdev1` at
+`92f064d`, median ms per launch:
+
+| pattern, N | `mlxkdev` (width 2) | `mlxkdev1` (width 1) | width 1 / width 2 |
+| --- | --- | --- | --- |
+| `type1` `2^17` | 0.395 | 0.297 | 0.75 |
+| `type1` `2^21` | 1.995 | 0.973 | 0.49 |
+| `type2` `2^17` | 1.247 | 0.876 | 0.70 |
+| `type2` `2^21` | 6.226 | 3.580 | 0.58 |
+
+I had expected a width-1 launch to cost nearly a width-2 one, since both read every entry's index and
+factor. At `2^21` it costs about half, so the vector reads dominate there. With §11's 5.94 ms and this ratio, the
+363 launches at `type2` `2^21` would take 1.61 s against the 1.51 s that 255 width-2 launches would. The
+solve's kernel stage measured 2.44 s, so a 1.5× gap remains that the launch mix does not explain. Errors are
+identical between the arms (3.5e-16 to 7.9e-16). `mlxkdev` reproduces §11 to 5%, while `jax64` ran 1.3–1.6×
+slower than in §7 and §11 (37.96 against 23.83 and 28.4 ns/state at `type2` `2^21`), so this run's ratios
+against `jax64` are inflated and are not quoted.
+
+A candidate the benchmark cannot see is the GPU idling between launches. In a solve, `rest`'s CPU work
+(about 10 ms per iteration at `type2` `2^21`) separates every launch, while the benchmark issues them
+back to back after a re-warm call. That is the clock ramp §6 suspected, and it is unmeasured.
 
 The `reuse` arm (`DeviceMatvec(reuse=True)`) tests the allocation side. It writes each upload into one
 persistent buffer per width, through a writable NumPy view of the MLX array's memory, falling back to a
@@ -409,8 +428,7 @@ already recycles freed buffers. On the stand-in `reuse` gives the same eigenvalu
 `device`, and its in-place path is the one taken. Since `encode` + `decode` were 0.57 s at `type2` `2^21`,
 that bounds what it can save there unless allocation also hides in `kernel`.
 
-GPU results are pending: `mlx_solve.py --arms pairs device reuse` and `mlx_pairs.py --arms jax64 mlxkdev
-mlxkdev1`.
+The solve run, `mlx_solve.py --arms pairs device reuse`, is pending.
 
 ## What it means
 
@@ -437,8 +455,9 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
    needs a measurement of how much of `rest` is vector work and how much is callback dispatch first.
 2. **Sizes past `2^21`**, toward spinchain's 20M: `mlx_solve.py --arms pairs device --log2-sizes 22 23 24`.
    Whether the matvec's share of the solve, and so the ratio, grows with `N` is unmeasured.
-3. The row kernel's threadgroup is a fixed 256 and untuned. Its 1.6× gap to the benchmark inside a solve
-   (§11) splits between the launch mix and allocation, pending §12's GPU run.
+3. The row kernel's threadgroup is a fixed 256 and untuned. Inside a solve it runs 1.5× slower than the
+   benchmark's launches predict (§12), which the launch mix does not explain. Allocation (the `reuse` arm)
+   and the GPU idling between launches are the candidates, and neither is measured.
 4. **`body()`'s single-column matvec** is padded to two columns in `fixed`/`aligned`, wasting a quarter
    of the kernel's work (§8). `device` runs it at width 1.
 5. The scatter, ELL and degree-ordered arms were not rerun under the new loop.
