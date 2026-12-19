@@ -9,7 +9,7 @@ in `/tmp`, uncommitted. Every GPU number is the user's run from their own termin
 `dff0f61` (which did not reproduce §4, after which the timing loop changed), §7 two runs at `d3e3fe2`, §9 at
 `70f39cf`, §11 at `b994af9`, §12 at `92f064d` and `b1e2696`, §13 at `17f661b`, §15's GPU table after `a756c19`, §16 after
 `2cf1be7`, §18's GPU tables at `fa9046f`, `4fab7e3`,
-`3e01a89` and `3eb1f13`, §19's at `5086f44` and `290b010`. §17 and §18 are this session's CPU measurements.
+`3e01a89` and `3eb1f13`, §19's at `5086f44`, `290b010` and `b5337e1`. §17 and §18 are this session's CPU measurements.
 
 ## The question
 
@@ -862,8 +862,22 @@ were 4–18% slower than the first run's, `rest` included, which this one-repeat
 
 **The output misses had one cause: size.** Of 242–392 misses per solve, all but 2 were `other size`, over just
 2 output addresses. XLA writes a `(N,)` result and a `(2, N)` result to the same address, so a cache holding one
-entry per address evicted itself on every call. The cache is now keyed by address and size. Not yet rerun;
-the mapping it should save is `submit` less GPU time, 1.4 s of `type1`'s 29.7 s solve at `2^24`.
+entry per address evicted itself on every call. The cache is now keyed by address and size.
+
+**Keyed by size, every call hits but the first three of each solve** (the user's rerun at `b5337e1`, one solve
+each). The mapping cost, `submit` less GPU time, falls with it, and the checks pass as before:
+
+| fixture | output hits | `submit` − GPU, before → after | solve | vs the first run's `pairs` |
+| --- | --- | --- | --- | --- |
+| `type1` `2^21` | 304 / 307 | 0.27 → 0.19 s | 3.673 s | 0.96× |
+| `type1` `2^24` | 398 / 401 | 1.39 → 0.34 s | 28.051 s | 1.55× |
+| `type2` `2^21` | 358 / 361 | 0.27 → 0.26 s | 5.407 s | 3.77× |
+| `type2` `2^24` | 454 / 457 | 2.77 → 0.47 s | 53.162 s | 5.33× |
+
+The saving is real, but the solve times move by more than it between runs: `rest` alone spans 22.6–23.3 s
+at `type1` `2^24` over the three runs, so the ratios here are within the first run's, not above them. **At
+`type1` `2^24` the matvec's GPU time is now 4.8 s of a 28.1 s solve.** The other 22.6 s is the solver's CPU
+work, so a faster matvec can no longer move the solve much.
 
 ## What it means
 
@@ -893,7 +907,8 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
    and a cache of wrapped buffers removes the mapping cost
    on a hit (§18), safe in the one remap tested. With LRU eviction every call hits, leaving the kernel plus
    0.2–0.9 ms against `pure_callback`'s 7.6–15.1 ms at `2^24`. On it the `type1` solve reaches 1.56× (§19).
-   Its output buffers missed the cache on size, about 1.4 s at `2^24`; keyed by size too now, not yet rerun.
+   Keyed by address and size, every call but the first three hits (§19). What remains at `type1` `2^24` is the
+   solver's CPU work, 22.6 of 28.1 s.
 2. **`rest`, now the largest stage** (§11). §15 measured the vector operations: float64 emulated on the GPU
    is 2.95–3.79× JAX's CPU at `2^24` and 1.3–1.8× at `2^22`, which bounds a port at about 2.7× `pairs` on
    `type1` `2^24`. Building one is the second solver implementation CLAUDE.md warns against, and pays
