@@ -4,7 +4,8 @@
 0.33.0 on the GPU, 2026-12-19. §1–§3 were written at `d931f01` by a session that could not open the Metal
 device (`MTLCopyAllDevices()` returned none), so its MLX checks ran against a numpy stand-in. §4 is the
 user's GPU run of the same script at `d931f01`, default arguments, from their own terminal; §6 a second
-run at `dff0f61` that did not reproduce §4's GPU times, and the timing loop changed since.
+run at `dff0f61` that did not reproduce §4's GPU times, after which the timing loop changed; §7 two runs
+under the new loop at `d3e3fe2`, which agree with each other and with §4's single-kernel times.
 
 ## The question
 
@@ -134,8 +135,9 @@ connection, so their claims below are from search snippets and abstracts and are
 ## 4. On the GPU
 
 All twelve arms, one interleaved run, 25 rounds each; median ns/state of one `(2, N)` matvec, with the
-ratio against `jax64`. **One run, in a fixed arm order: §6 found the GPU times move 2–4× between runs, so
-treat the ratios between GPU arms as unreplicated.** The errors stand.
+ratio against `jax64`. One run, in a fixed arm order; §6 found that order moved GPU times 2–4×, and §7's
+reruns under a shuffled loop reproduce this table's `mlxk`/`mlxk64` times at `type2` `2^21`. The arms §7
+did not rerun (the scatter, ELL and degree-ordered ones) stand on this run alone.
 
 | arm | `type1` `2^17` | `type1` `2^21` | `type2` `2^17` | `type2` `2^21` | err |
 | --- | --- | --- | --- | --- | --- |
@@ -216,11 +218,36 @@ The user's run of `--arms jax64 mlxk mlxk64 mlxkfx` at `dff0f61`, median ns/stat
 The loop now shuffles the arm order each round (seeded), gives each arm one untimed call per round to
 re-warm the device, and times `--inner` back-to-back calls per sample. Rerun before quoting any GPU ratio.
 
+## 7. Two runs under the shuffled loop: the ranking settles
+
+The user's two runs of `--arms jax64 jax32 mlxk mlxk64 mlxkfx` at `d3e3fe2`, default `--inner 5`, back to
+back. Median ns/state, run A / run B, ratio against `jax64` from run A:
+
+| arm | `type1` `2^17` | `type1` `2^21` | `type2` `2^17` | `type2` `2^21` | err |
+| --- | --- | --- | --- | --- | --- |
+| `jax64` | 2.76 / 2.76 | 3.11 / 3.09 | 16.92 / 17.40 | 23.83 / 24.07 | reference |
+| `jax32` | 2.42 / 2.41, 1.14× | 2.24 / 2.25, 1.38× | 15.83 / 16.11, 1.07× | 20.57 / 21.03, 1.16× | 3.3e-7 to 4.6e-7 |
+| `mlxk` | 1.31 / 1.31, 2.10× | 0.24 / 0.24, 13.20× | 1.74 / 1.91, 9.74× | 0.50 / 0.50, 47.61× | 3.4e-7 to 4.8e-7 |
+| `mlxkfx` | 1.49 / 1.47, 1.85× | 0.50 / 0.52, 6.23× | 3.10 / 3.38, 5.45× | 1.16 / 1.15, 20.48× | 4.8e-16 to 9.4e-16 |
+| `mlxk64` | 1.60 / 1.56, 1.73× | 0.66 / 0.65, 4.72× | 4.67 / 4.99, 3.62× | 1.55 / 1.54, 15.42× | 9.9e-15 to 2.1e-14 |
+
+- **The two runs agree**: within 1–3% at `2^21`, and within 10% at `type2` `2^17`, the noisiest cell,
+  where `mlxk64`'s min and median still differ by 1.6× (2.85 against 4.67). They also agree with §4's
+  `mlxk` and `mlxk64` at `type2` `2^21` (0.50 against 0.52, 1.55 against 1.54). So §6's slow GPU numbers
+  were a property of the loop, not the kernels: the same kernels returned to §4's times once only the loop changed. The loop changed three things at once (shuffle, re-warm, back-to-back calls), so which of them mattered is not isolated.
+- **f32 is fastest in every cell**: 1.86–40.6× `jax32`, its like-for-like CPU arm.
+- **Fixed point beats df64 in every cell**, 1.07–1.51×, and is 20× more accurate (about 1e-15 against
+  1e-14). It reads the same bytes per entry, so the difference is arithmetic: integer limb products in
+  `long` against about 20 f32 operations per df64 multiply-add.
+- **Fixed point costs 1.13–2.32× the f32 kernel** and beats `jax64` by 1.85–20.5×.
+
 ## What it means
 
-**The matvec gate is passed, at f64-class accuracy.** In two runs, both f64-class row kernels (df64 and
-fixed point) beat JAX's f64 `"pairs"` on the same chip's CPU in every cell, by at least 1.8× and by 5–17×
-at `type2` `2^21`. The exact ratios wait on a rerun under the new loop (§6). That reverses the
+**The matvec gate is passed, at f64-class accuracy, and fixed point is the kernel to build on.** On this
+chip the integer-limb row kernel beats JAX's f64 `"pairs"` on the CPU by 1.85–20.5×, growing with `N` and
+with entries per state, at about 1e-15. It is also bit-reproducible and immune to compiler settings by
+construction, and faster than df64 in every cell. f32 is a further 1.13–2.32× for a 1e-7 matvec, which the
+repo has closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`"). That reverses the
 premise of the deleted MLX port, though not its measurement: the port's 1.85× loss was per iteration of
 the whole solver at small `N` with a dense matvec, and nothing here has run a solver.
 
@@ -242,8 +269,9 @@ What a whole solve would need, and what is unmeasured:
 2. Sizes past `2^21`, toward spinchain's 20M, where `jax64` leaves cache and the GPU's bandwidth matters
    more.
 3. The row kernel's threadgroup is a fixed 256 and untuned.
-4. **A rerun under the shuffled, re-warmed loop** (§6), twice, to settle the GPU arms' ranking and
-   the size of their win; and whether f32, df64 or fixed point is the kernel to build a solver on.
+4. **The fixed-point output stays as `int64` limbs** decoded on the host, untimed (§5). A solver needs
+   it decoded on the device, into whatever form its vector arithmetic uses; that pass is unmeasured.
+5. The scatter, ELL and degree-ordered arms were not rerun under the new loop.
 
 ## The script
 
