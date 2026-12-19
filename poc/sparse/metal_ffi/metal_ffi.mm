@@ -70,9 +70,10 @@ static MetalState& metal() {
   return state;
 }
 
-// The VM object backing p and its region's start; false if unknown. Ids are recycled once an object is freed,
-// so a match proves the same memory only while something holds the old object (MetalFfiRemapTest).
-static bool backing(void* p, uint64_t& object, uint64_t& region) {
+// The VM object backing p and p's offset within it; false if unknown. Ids are recycled once an object is freed,
+// so a match proves the same memory only while something holds the old object (MetalFfiRemapTest). The
+// offset, unlike the map entry's start, survives the kernel splitting or merging entries around p.
+static bool backing(void* p, uint64_t& object, uint64_t& offset) {
   for (natural_t depth = 0;; ++depth) {
     mach_vm_address_t addr = reinterpret_cast<mach_vm_address_t>(p);
     mach_vm_size_t size = 0;
@@ -86,42 +87,65 @@ static bool backing(void* p, uint64_t& object, uint64_t& region) {
     }
     if (info.is_submap) continue;
     object = info.object_id;
-    region = addr;
+    offset = info.offset + (reinterpret_cast<mach_vm_address_t>(p) - addr);
     return object != 0;
   }
 }
 
 // backing()'s object for p, 0 if unknown: exported so metal_ffi.py can watch ids across remaps.
 extern "C" uint64_t MetalFfiObject(void* p) {
-  uint64_t object = 0, region = 0;
-  return backing(p, object, region) ? object : 0;
+  uint64_t object = 0, offset = 0;
+  return backing(p, object, offset) ? object : 0;
 }
 
-// Wrapped buffers kept across calls, keyed by address, reused only while the same VM object backs it.
+// Wrapped buffers kept across calls, keyed by address, reused only while the same VM object and offset back it.
+// Least recently used goes first: each entry pins its pages, freed by XLA or not.
 struct Wrapped {
   size_t bytes;
   uint64_t object;
-  uint64_t region;
+  uint64_t offset;
+  uint64_t used;
   id<MTLBuffer> buffer;
 };
 static std::mutex cache_mutex;
 static std::unordered_map<uintptr_t, Wrapped> cache;
+static uint64_t clock_tick = 0;
+constexpr size_t kCacheEntries = 8;
 
-static id<MTLBuffer> wrap_cached(id<MTLDevice> device, void* p, size_t bytes, bool& hit) {
-  uint64_t object = 0, region = 0;
-  bool known = backing(p, object, region);
+// outcome: 1 hit; 0 not cached; -1 another VM object; -2 another offset; -3 another size; -4 object unknown.
+static id<MTLBuffer> wrap_cached(id<MTLDevice> device, void* p, size_t bytes, int& outcome) {
+  uint64_t object = 0, offset = 0;
+  bool known = backing(p, object, offset);
   std::lock_guard<std::mutex> lock(cache_mutex);
   uintptr_t key = reinterpret_cast<uintptr_t>(p);
   auto it = cache.find(key);
-  hit = known && it != cache.end() && it->second.bytes == bytes && it->second.object == object &&
-        it->second.region == region;
-  if (hit) return it->second.buffer;
+  if (!known) {
+    outcome = -4;
+  } else if (it == cache.end()) {
+    outcome = 0;
+  } else if (it->second.object != object) {
+    outcome = -1;
+  } else if (it->second.offset != offset) {
+    outcome = -2;
+  } else if (it->second.bytes != bytes) {
+    outcome = -3;
+  } else {
+    outcome = 1;
+    it->second.used = ++clock_tick;
+    return it->second.buffer;
+  }
   if (it != cache.end()) cache.erase(it);
   id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:p length:bytes options:MTLResourceStorageModeShared
                                               deallocator:nil];
   if (known && buffer != nil) {
-    if (cache.size() >= 8) cache.erase(cache.begin());  // each entry pins its pages
-    cache[key] = Wrapped{bytes, object, region, buffer};
+    if (cache.size() >= kCacheEntries) {
+      auto oldest = cache.begin();
+      for (auto e = cache.begin(); e != cache.end(); ++e) {
+        if (e->second.used < oldest->second.used) oldest = e;
+      }
+      cache.erase(oldest);
+    }
+    cache[key] = Wrapped{bytes, object, offset, ++clock_tick, buffer};
   }
   return buffer;
 }
@@ -147,9 +171,9 @@ static std::string dispatch(MetalState& m, id<MTLBuffer> bx, id<MTLBuffer> by, u
 }
 
 // The cache's hazard on memory this function owns: apply the kernel to `in` through the cache, map fresh pages
-// holding other values over it, and apply it through the cache again. result = [first call's input hit, second
-// call's input hit, second output correct, VM objects equal]. Returns 0; -1 without a device, -2 if mmap fails,
-// -3 if a dispatch fails.
+// holding other values over it, and apply it through the cache again. result = [first and second calls' input
+// outcomes (wrap_cached's), second output correct, VM objects equal]. Returns 0; -1 without a device, -2 if
+// mmap fails, -3 if a dispatch fails.
 extern "C" int64_t MetalFfiRemapTest(double* result) {
   MetalState& m = metal();
   if (!m.error.empty()) return -1;
@@ -161,25 +185,25 @@ extern "C" int64_t MetalFfiRemapTest(double* result) {
   if (in == MAP_FAILED || out == MAP_FAILED) return -2;
   int64_t status = 0;
   @autoreleasepool {
-    bool first = false, second = false, hit = false;
-    uint64_t before = 0, after = 0, region = 0;
+    int first = 0, second = 0, hit = 0;
+    uint64_t before = 0, after = 0, offset = 0;
     double gpu = 0.0;
     for (uint32_t k = 0; k < n; ++k) in[k] = 1.0;
     id<MTLBuffer> bx = wrap_cached(m.device, in, bytes, first);
     id<MTLBuffer> by = wrap_cached(m.device, out, bytes, hit);
-    backing(in, before, region);
+    backing(in, before, offset);
     if (!dispatch(m, bx, by, n, gpu).empty()) status = -3;
     bx = nil;
     if (mmap(in, bytes, prot, flags | MAP_FIXED, -1, 0) == MAP_FAILED) status = -2;
     for (uint32_t k = 0; k < n; ++k) in[k] = 2.0;
-    backing(in, after, region);
+    backing(in, after, offset);
     bx = wrap_cached(m.device, in, bytes, second);
     by = wrap_cached(m.device, out, bytes, hit);
     if (!dispatch(m, bx, by, n, gpu).empty()) status = -3;
     bool correct = true;
     for (uint32_t k = 0; k < n && correct; ++k) correct = out[k] == -2.0;
-    result[0] = first ? 1.0 : 0.0;
-    result[1] = second ? 1.0 : 0.0;
+    result[0] = first;
+    result[1] = second;
     result[2] = correct ? 1.0 : 0.0;
     result[3] = before == after ? 1.0 : 0.0;
   }
@@ -194,7 +218,7 @@ extern "C" int64_t MetalFfiRemapTest(double* result) {
 }
 
 // info = [handler s, GPU s, input address mod page, output mod page, wrap s, submit-to-complete s, input
-// address, output address, input cache hit, output cache hit, input VM object, output VM object].
+// address, output address, input and output cache outcomes (wrap_cached's), input and output VM objects].
 // nocopy: 1 wraps XLA's buffers in place, 0 copies through Metal buffers, 2 (probe) copies on the CPU, no GPU,
 // 3 wraps in place through the cache.
 static ffi::Error NegateImpl(ffi::AnyBuffer x, ffi::Result<ffi::AnyBuffer> y,
@@ -214,9 +238,9 @@ static ffi::Error NegateImpl(ffi::AnyBuffer x, ffi::Result<ffi::AnyBuffer> y,
   report[6] = static_cast<double>(reinterpret_cast<uintptr_t>(in));
   report[7] = static_cast<double>(reinterpret_cast<uintptr_t>(out));
   report[4] = report[5] = report[8] = report[9] = 0.0;
-  uint64_t object = 0, region = 0;
-  report[10] = backing(in, object, region) ? static_cast<double>(object) : -1.0;
-  report[11] = backing(out, object, region) ? static_cast<double>(object) : -1.0;
+  uint64_t object = 0, offset = 0;
+  report[10] = backing(in, object, offset) ? static_cast<double>(object) : -1.0;
+  report[11] = backing(out, object, offset) ? static_cast<double>(object) : -1.0;
   if (nocopy == 2) {
     std::memcpy(out, in, bytes);
     report[1] = 0.0;
@@ -238,11 +262,11 @@ static ffi::Error NegateImpl(ffi::AnyBuffer x, ffi::Result<ffi::AnyBuffer> y,
                                            std::to_string(bytes % page));
       }
       if (nocopy == 3) {
-        bool hx = false, hy = false;
+        int hx = 0, hy = 0;
         bx = wrap_cached(m.device, in, bytes, hx);
         by = wrap_cached(m.device, out, bytes, hy);
-        report[8] = hx ? 1.0 : 0.0;
-        report[9] = hy ? 1.0 : 0.0;
+        report[8] = hx;
+        report[9] = hy;
       } else {
         bx = [m.device newBufferWithBytesNoCopy:in length:bytes options:MTLResourceStorageModeShared
                                     deallocator:nil];

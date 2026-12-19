@@ -141,6 +141,24 @@ ARMS = {
 }
 
 
+OUTCOMES = {
+    1: "hit",
+    0: "new",
+    -1: "other object",
+    -2: "other offset",
+    -3: "other size",
+    -4: "unknown",
+}
+
+
+def outcomes(codes):
+    """wrap_cached's outcomes, counted: ``hit 120 / new 1 / other object 4``."""
+    values, counts = np.unique(np.asarray(codes).astype(int), return_counts=True)
+    return " / ".join(
+        f"{OUTCOMES[int(v)]} {c}" for v, c in sorted(zip(values, counts, strict=True), reverse=True)
+    )
+
+
 def call(fn, x):
     y, info = fn(x)
     jax.block_until_ready(y)
@@ -202,7 +220,7 @@ def measure(width, log2, extra=0):
                 else f"wrap {med(4):.3f}, submit-to-complete {med(5):.3f}, GPU {med(1):.3f} ms; "
             )
             if arm == "cached":
-                split += f"hits {int(r[:, 8].sum())} input / {int(r[:, 9].sum())} output; "
+                split += f"input {outcomes(r[:, 8])}, output {outcomes(r[:, 9])}; "
             note = (
                 f"  ({split}{len(np.unique(r[:, 6]))} input / {len(np.unique(r[:, 7]))} output addresses"
                 f" over {len(r)} calls)"
@@ -235,7 +253,7 @@ def churn(rounds=60):
                 y, info = call(fn, x)
                 stats["calls"] += 1
                 stats["wrong"] += not check(arm, x, y)
-                stats["hits"] += int(info[8] + info[9])
+                stats["hits"] += int(info[8] == 1) + int(info[9] == 1)
                 for addr, obj in ((info[6], info[10]), (info[7], info[11])):
                     objects.setdefault(addr, set()).add(obj)
                 del x, y
@@ -265,15 +283,16 @@ def remap_test():
     if status != 0:
         print(f"\nremap test: not run, status {status} (-1: no Metal device)", flush=True)
         return
-    first, second, correct, same = (bool(v) for v in result)
-    if correct and not second:
+    first, second = (OUTCOMES[int(v)] for v in result[:2])
+    correct, same = bool(result[2]), bool(result[3])
+    if correct and second != "hit":
         verdict = "SAFE: the remap was detected and rewrapped"
     elif correct:
         verdict = "hit, yet correct: the wrapped buffer follows the address"
     else:
         verdict = "UNSAFE: the cache served the old pages"
     print(
-        f"\nremap test: first call hit {first}, after remap hit {second}, output correct {correct},"
+        f"\nremap test: first call {first}, after remap {second}, output correct {correct},"
         f" VM object id unchanged {same}: {verdict}",
         flush=True,
     )

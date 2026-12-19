@@ -8,7 +8,8 @@
 in `/tmp`, uncommitted. Every GPU number is the user's run from their own terminal: §4 at `d931f01`, §6 at
 `dff0f61` (which did not reproduce §4, after which the timing loop changed), §7 two runs at `d3e3fe2`, §9 at
 `70f39cf`, §11 at `b994af9`, §12 at `92f064d` and `b1e2696`, §13 at `17f661b`, §15's GPU table after `a756c19`, §16 after
-`2cf1be7`, §18's GPU table at `fa9046f`. §17 and §18 are this session's CPU measurements.
+`2cf1be7`, §18's GPU tables at `fa9046f`, `4fab7e3` and
+`3e01a89`. §17 and §18 are this session's CPU measurements.
 
 ## The question
 
@@ -743,6 +744,31 @@ over it, applies the kernel through the cache again, and reports whether the out
 test also checks every result bit for bit across fresh arrays of varying sizes. In this session the churn saw
 6 addresses, none of them backed by more than one object. That exercises nothing: XLA did not remap here.
 
+**On the GPU the cache is safe in the remap test and removes the mapping cost when it hits, but it hit too
+rarely at `2^24`.** The user's run at `3e01a89`:
+
+- **`remap_test`: SAFE.** The second call missed, rewrapped and computed the right output. The VM object id
+  changed, so the cached buffer had kept the old object alive. That is one test of one remap, not a proof.
+- **Churn**: 60 calls, 0 wrong, 13 hits, 7 addresses, none seen over two objects.
+- **Timings**, median ms, and the cache's hits over 125 calls:
+
+| width, N | `nocopy` | `cached` (min) | its GPU kernel | input / output hits | `callback` |
+| --- | --- | --- | --- | --- | --- |
+| 1, `2^20` | 0.564 | 0.276 (0.229) | 0.068 | 125 / 124 | 0.459 |
+| 2, `2^20` | 0.992 | 0.480 (0.361) | 0.163 | 125 / 124 | 0.949 |
+| 1, `2^22` | 2.298 | 1.647 (1.014) | 0.802 | 125 / 124 | 1.886 |
+| 2, `2^22` | 3.829 | 2.266 (0.969) | 1.068 | 125 / 104 | 3.793 |
+| 1, `2^24` | 5.204 | 4.960 (1.489) | 1.433 | 48 / 50 | 7.663 |
+| 2, `2^24` | 9.465 | 9.122 (2.833) | 2.378 | 27 / 19 | 15.115 |
+
+A hit leaves almost nothing but the kernel: `cached`'s minimum at width 1, `2^24` is 1.489 ms against a 1.433 ms
+kernel, and 0.276 ms against `callback`'s 0.459 at `2^20`. **At `2^24` most calls missed**, though the input array
+never changed. There were two candidates. The cache held 8 entries and evicted an arbitrary one, with
+earlier sizes' entries still in it. And it keyed on the start of the VM map entry, which the kernel can move by
+merging neighbouring entries over unchanged memory. The handler now evicts the least recently used entry,
+keys on the object and the offset within it, and reports each miss's reason (`other object`, `other offset`,
+`other size`, `new`).
+
 ## What it means
 
 **With its matvec on this Apple GPU, an `sqd` solve's solve stage is 4.0–5.5× the library's CPU `"pairs"` on
@@ -766,8 +792,9 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 
 1. **The hybrid's host traffic on `type1`**: 14.1 of 39.6 s at `2^24` (§17). A `jax.ffi` call giving the
    kernel XLA's own buffers would remove it. Those buffers are page-aligned and Metal wraps them in place (§18),
-   but 3.8 ms per 256 MiB after submit is paid per new buffer object. A cache could skip it
-   only if a remap is detected, which `remap_test` checks on the device. The matvec is not rebuilt on it.
+   and a cache of wrapped buffers removes the mapping cost
+   on a hit (§18), safe in the one remap tested. Its hit rate at `2^24` awaits the LRU rerun; the matvec is
+   not rebuilt on it.
 2. **`rest`, now the largest stage** (§11). §15 measured the vector operations: float64 emulated on the GPU
    is 2.95–3.79× JAX's CPU at `2^24` and 1.3–1.8× at `2^22`, which bounds a port at about 2.7× `pairs` on
    `type1` `2^24`. Building one is the second solver implementation CLAUDE.md warns against, and pays
