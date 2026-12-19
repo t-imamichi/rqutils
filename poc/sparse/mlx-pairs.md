@@ -241,13 +241,61 @@ back. Median ns/state, run A / run B, ratio against `jax64` from run A:
   `long` against about 20 f32 operations per df64 multiply-add.
 - **Fixed point costs 1.13–2.32× the f32 kernel** and beats `jax64` by 1.85–20.5×.
 
+## 8. Whole solves: the global-scale fixed point fails, an exponent-aligned one does not
+
+`poc/sparse/mlx_solve.py`, the gate after the matvec one. It is a hybrid on purpose: the solver is the
+library's own `_solve`, so `ground_locg` with every guard, the default prefilter and f64 vectors, all in JAX on
+the CPU. Only the matvec moves, through `jax.pure_callback` to the Metal kernel. Both arms build the same
+operator and run `sqd`'s own independent residual check (`_sparse_residual`, then `_checked_eigval`), so a
+wrong eigenpair raises. No second solver is written, which CLAUDE.md warns against.
+
+**The global-scale kernel (`mlxkfx`, §5) cannot serve the solver.** On the numpy stand-in at `2^12` it did
+not converge on `type1` in 1000 iterations, against `pairs`' 43, and took 75 iterations against 61 on
+`type2`. The matvec benchmark could not see this: its test vector is random, which is the worst
+possible fixture for it. Against an exact rational reference (`fractions.Fraction` over the library's
+own entries), ‖Δy‖ / (‖H‖·‖v‖) in units of eps at `2^12`:
+
+| vector | library f64 `"pairs"` | global-scale fixed point | exponent-aligned |
+| --- | --- | --- | --- |
+| `type1`, random | 0.09 | 0.97 | 0.00 |
+| `type1`, ground state | 8.34 | 3.34 | 0.00 |
+| `type2`, random | 0.27 | 0.79 | 0.00 |
+| `type2`, ground state | 1.07 | 6.02 | 0.00 |
+
+One scale per array makes the error absolute: 2^-53·max|v| in every component. So it grows as
+√N·max|v|/‖v‖, which is 34–47 for a ground state at `2^12` against 2.9 for the random vector. **The size of
+the error does not decide convergence**, though: the library's f64 kernel has the *larger* error on
+`type1`'s ground state and converges. The likely difference is direction. f64 rounds each component
+relative to itself, so its error lies largely along `x`, where θ absorbs it; the fixed-point error is
+uniform noise across all N components, which lands in the residual. That fits both measurements, but no
+experiment has isolated it. The way to judge a kernel here is the solve, not the matvec error.
+
+**The exponent-aligned kernel (`mlxkal`, `mlx_fixed.AlignedMatvec`) is correctly rounded and leaves the
+trajectory unchanged.** Each value carries its own exponent next to its 53-bit mantissa limbs. Each row first
+finds its largest product exponent, then sums every product, shifted to it with rounding, in integers.
+Against the exact reference it is 0.00 eps in all four cells, so the exact sum is rounded once at the end.
+Through the solver it took exactly `pairs`' iteration counts, 43 and 61, with eigenvalues within 5.3e-15 of
+`pairs`' and 1.6e-14 of `hproj` + `eigsh`. Equal iteration counts are the test CLAUDE.md asks for when a
+change must not alter the solve. It keeps the integer kernel's properties: exact accumulation, no
+dependence on compiler settings, bit-reproducible. Its costs are more bytes (an `int32` exponent per value:
+28 B per entry and 24 B per complex value, against 20 and 16) and a second pass over each row's entries.
+
+The stand-in's times are numpy's. **No GPU timing of a solve exists yet**, nor of `mlxkal`'s matvec. What
+the solve reports is meant to settle that: `solve` splits into the callback's `encode` (f64 to limbs, and
+upload), `kernel`, `decode` (download, and limbs to complex128) and `rest`, the solver's own work plus
+callback dispatch. Applied columns per iteration were 3.9–4.6 on the stand-in. `body()`'s third matvec
+applies one column, which the kernel pads to two, so a quarter of the kernel's work is wasted.
+
 ## What it means
 
-**The matvec gate is passed, at f64-class accuracy, and fixed point is the kernel to build on.** On this
-chip the integer-limb row kernel beats JAX's f64 `"pairs"` on the CPU by 1.85–20.5×, growing with `N` and
-with entries per state, at about 1e-15. It is also bit-reproducible and immune to compiler settings by
-construction, and faster than df64 in every cell. f32 is a further 1.13–2.32× for a 1e-7 matvec, which the
-repo has closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`"). That reverses the
+**The matvec gate is passed at f64-class accuracy; the kernel to build on is the exponent-aligned one.**
+§7 ranked the global-scale fixed-point kernel first, 1.85–20.5× JAX's f64 `"pairs"` on the CPU and faster
+than df64 in every cell. That holds for the matvec, but §8 found it unusable in the solver: its error is
+uniform across components, and a solve with it did not converge. The exponent-aligned variant is correctly
+rounded, leaves the solver's iteration counts unchanged, and keeps the integer kernel's exactness and
+immunity to compiler settings. Its GPU speed is unmeasured, and is expected to sit between the global-scale
+kernel and df64, since it moves more bytes and makes two passes. f32 is faster still, but it gives a 1e-7
+matvec, which the repo has closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`"). That reverses the
 premise of the deleted MLX port, though not its measurement: the port's 1.85× loss was per iteration of
 the whole solver at small `N` with a dense matvec, and nothing here has run a solver.
 
@@ -263,14 +311,14 @@ What a whole solve would need, and what is unmeasured:
 
 ## Open
 
-1. **A whole-solve prototype**: `ground_locg`'s iteration in MLX with df64 vectors and the `mlxk64`
-   matvec, against `sqd(matvec=Matvec.PAIRS)`, judged on time to the same eigenvalue and on the true f64
-   residual. This decides whether the matvec win survives Amdahl.
+1. **The whole solve on the GPU** (§8): `uv run --with mlx python poc/sparse/mlx_solve.py`, and
+   `mlx_pairs.py --arms jax64 mlxk mlxk64 mlxkal` for the aligned kernel's matvec. If `encode` + `decode`
+   dominate `solve`, the next step is reading f64 bits on the device (integer ops on the words of each
+   value, no host conversion) and assembling f64 bits from the accumulators there.
 2. Sizes past `2^21`, toward spinchain's 20M, where `jax64` leaves cache and the GPU's bandwidth matters
    more.
 3. The row kernel's threadgroup is a fixed 256 and untuned.
-4. **The fixed-point output stays as `int64` limbs** decoded on the host, untimed (§5). A solver needs
-   it decoded on the device, into whatever form its vector arithmetic uses; that pass is unmeasured.
+4. **`body()`'s single-column matvec** is padded to two columns, wasting a quarter of the kernel's work (§8).
 5. The scatter, ELL and degree-ordered arms were not rerun under the new loop.
 
 ## The script
@@ -283,7 +331,7 @@ What a whole solve would need, and what is unmeasured:
 | `--patterns` | `type1 type2` | field patterns, as `poc/eigenpair_check_scale.patterns` |
 | `--delta` | 0.5 | XXZ anisotropy |
 | `--log2-sizes` | `17 21` | subspace sizes, Hamming shells around both Néel states |
-| `--arms` | all thirteen | any of `jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64 mlxkfx` |
+| `--arms` | all fourteen | any of `jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64 mlxkfx mlxkal` |
 | `--rounds` | 25 | interleaved timed rounds per arm |
 | `--warmup` | 3 | untimed calls per arm before any timing |
 | `--inner` | 5 | back-to-back calls per timed sample, after one untimed call per arm per round |
@@ -293,3 +341,15 @@ What a whole solve would need, and what is unmeasured:
 MLX is loaded through `importlib`, so `ty` is clean without it. Without MLX, or without a Metal device,
 the MLX arms are skipped with a warning and the JAX arms still run. The ELL build only runs when an ELL
 arm is selected.
+
+`poc/sparse/mlx_solve.py` (§8), checked against its argparse:
+
+| flag | default | meaning |
+| --- | --- | --- |
+| `--num-qubits`, `--patterns`, `--delta`, `--log2-sizes` | 60, `type1 type2`, 0.5, `17 21` | the fixture, as above |
+| `--arms` | `pairs fixed aligned` | the library's `"pairs"`; the solver with the global-scale or the exponent-aligned kernel |
+| `--repeats` | 3 | timed solves per arm, alternating, after one untimed warm-up solve each |
+| `--oracle-log2` | 14 | largest size checked against `hproj` + `eigsh` |
+
+Both scripts load the kernels from `poc/sparse/mlx_fixed.py`. A solve that fails `_checked_eigval` is
+reported as `FAILED` with the error's first sentence, and the remaining arms still run.
