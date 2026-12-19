@@ -2431,11 +2431,11 @@ over the complex carry per scan step, so cost is `O(N × steps)`. `_scan_add` no
 imaginary parts on CUDA only: GH200 2.5–17.9× per iteration, no temp cost, every sparse kernel past
 `"indices"` (cross-run); ungated, CPU ran 0.68–0.90× with +1 `out`, hence the gate. `poc/sparse/split.md` §1, §3, §4
 
-### sqd `"pairs"` on an Apple GPU: exponent-aligned integer row kernel, solve timing pending (2026-12-19)
+### sqd `"pairs"` on an Apple GPU: the aligned kernel solves correctly, but host conversions lose it (2026-12-19)
 
-M5 Max, MLX 0.33. Global-scale fixed point beat JAX f64 `"pairs"` 1.85–20.5× per matvec, but a solve with it
-did not converge (uniform absolute error); an exponent-aligned integer kernel is correctly rounded and keeps
-the solver's iteration counts. Its GPU solve is unmeasured. `poc/sparse/mlx-pairs.md` §7, §8
+M5 Max, MLX 0.33: an exponent-aligned integer Metal kernel, correctly rounded, keeps `ground_locg`'s iteration
+counts (global-scale fixed point does not converge). Its matvec is 1.4–9.8× JAX f64 `"pairs"`, but a solve is
+0.08–0.38×, lost to per-call host conversions; solver vectors cap it at ~1.1–4.2×. `poc/sparse/mlx-pairs.md` §8, §9
 
 ## Warm starts, collectives and the eigenpair check (2026-09)
 
