@@ -8,8 +8,8 @@
 in `/tmp`, uncommitted. Every GPU number is the user's run from their own terminal: §4 at `d931f01`, §6 at
 `dff0f61` (which did not reproduce §4, after which the timing loop changed), §7 two runs at `d3e3fe2`, §9 at
 `70f39cf`, §11 at `b994af9`, §12 at `92f064d` and `b1e2696`, §13 at `17f661b`, §15's GPU table after `a756c19`, §16 after
-`2cf1be7`, §18's GPU tables at `fa9046f`, `4fab7e3` and
-`3e01a89`. §17 and §18 are this session's CPU measurements.
+`2cf1be7`, §18's GPU tables at `fa9046f`, `4fab7e3`,
+`3e01a89` and `3eb1f13`. §17 and §18 are this session's CPU measurements.
 
 ## The question
 
@@ -769,6 +769,25 @@ merging neighbouring entries over unchanged memory. The handler now evicts the l
 keys on the object and the offset within it, and reports each miss's reason (`other object`, `other offset`,
 `other size`, `new`).
 
+**With those two changes every call hits, and a wrapped call costs the kernel plus 0.2–0.9 ms.** The user's
+rerun at `3eb1f13` hit 125 of 125 inputs and 124 of 125 outputs at every size; the one miss is the first output,
+`new`. Every result was bit-identical, the off-page size was refused, churn found 0 wrong in 60 calls (86 hits
+of 120 lookups), and `remap_test` was SAFE again, the miss now reported as `other object`. Median ms:
+
+| width, N | `cached` (min) | its GPU kernel | `nocopy` | `callback` | `callback` / `cached` |
+| --- | --- | --- | --- | --- | --- |
+| 1, `2^20` | 0.259 (0.232) | 0.052 | 0.570 | 0.455 | 1.76× |
+| 2, `2^20` | 0.477 (0.341) | 0.145 | 0.953 | 0.978 | 2.05× |
+| 1, `2^22` | 1.736 (0.935) | 0.858 | 2.031 | 1.891 | 1.09× |
+| 2, `2^22` | 1.974 (1.208) | 1.063 | 3.660 | 3.790 | 1.92× |
+| 1, `2^24` | 2.172 (1.448) | 1.410 | 5.460 | 7.647 | 3.52× |
+| 2, `2^24` | 3.307 (2.380) | 2.375 | 9.151 | 15.061 | 4.55× |
+
+`callback` is `pure_callback` on the CPU, with no GPU work, so the last column is the round trip a `jax.ffi`
+matvec saves, not a matvec speedup. At `2^24` that is 5.5 ms per width-1 call and 11.8 per width-2. §17's
+measured round trip inside a `type1` solve was 11.1 and 23.9 ms, so the saving there is likely larger than
+this microbenchmark's. The `cpu` arm negates on the CPU and is no baseline for the matvec.
+
 ## What it means
 
 **With its matvec on this Apple GPU, an `sqd` solve's solve stage is 4.0–5.5× the library's CPU `"pairs"` on
@@ -793,8 +812,8 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 1. **The hybrid's host traffic on `type1`**: 14.1 of 39.6 s at `2^24` (§17). A `jax.ffi` call giving the
    kernel XLA's own buffers would remove it. Those buffers are page-aligned and Metal wraps them in place (§18),
    and a cache of wrapped buffers removes the mapping cost
-   on a hit (§18), safe in the one remap tested. Its hit rate at `2^24` awaits the LRU rerun; the matvec is
-   not rebuilt on it.
+   on a hit (§18), safe in the one remap tested. With LRU eviction every call hits, leaving the kernel plus
+   0.2–0.9 ms against `pure_callback`'s 7.6–15.1 ms at `2^24`. The matvec is not rebuilt on it yet.
 2. **`rest`, now the largest stage** (§11). §15 measured the vector operations: float64 emulated on the GPU
    is 2.95–3.79× JAX's CPU at `2^24` and 1.3–1.8× at `2^22`, which bounds a port at about 2.7× `pairs` on
    `type1` `2^24`. Building one is the second solver implementation CLAUDE.md warns against, and pays
