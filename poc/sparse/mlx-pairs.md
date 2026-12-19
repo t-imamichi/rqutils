@@ -718,11 +718,30 @@ the gain.** The user's run at `fa9046f`, median ms:
   so it is not launch overhead. It leaves `nocopy` at 0.6–1.5× `callback`'s round trip.
 - **`copy` is 5–7× slower than `nocopy`**: Metal allocating and filling fresh buffers.
 
-What grows with size is unattributed. The candidate is Metal mapping XLA's pages for the GPU each time it
-wraps them. The handler now splits `nocopy` into wrapping and submit-to-complete, and records each call's
-addresses. Here XLA reused one input address and three output addresses over 25 calls at every size. So
-a cache of wrapped buffers keyed by address would nearly always hit. It would be wrong if XLA freed a
-buffer and the address came back over different pages, which a cache must detect. That is unbuilt.
+**The cost is after submit, not in wrapping.** The user's rerun with the split, median ms:
+
+| width, N | wrap | submit-to-complete | GPU kernel | submit-to-complete less kernel |
+| --- | --- | --- | --- | --- |
+| 1, `2^20` | 0.012 | 0.467 | 0.055 | 0.41 |
+| 1, `2^22` | 0.024 | 1.869 | 0.534 | 1.34 |
+| 1, `2^24` | 0.039 | 5.330 | 1.575 | 3.76 |
+| 2, `2^24` | 0.053 | 9.016 | 2.569 | 6.45 |
+
+Creating the no-copy buffers is cheap; what grows with size happens once the command buffer runs. That fits
+Metal mapping the pages for the GPU on the first use of each new buffer object, which no measurement here
+isolates. XLA reused one input address and three output addresses over all 125 calls. So keeping the
+wrapped buffers across calls, keyed by address, would nearly always reuse one.
+
+**A cache keyed by address is only safe if a remap is detected, and a VM object id alone does not detect one.**
+The handler's `cached` arm reuses a buffer only while `mach_vm_region_recurse` reports the same `object_id`
+behind the address. In this session, mapping fresh memory over one address three times gave the ids
+`1831589829, 212069242, 1831589829`: the kernel recycles a freed object's id, so the third mapping looks like
+the first (reproduced in a second run). The check can still hold if a cached Metal buffer keeps the old
+object alive, since its id then cannot be recycled. Whether it does is Metal's behaviour, and the script's
+`remap_test` measures it on the device. It wraps memory through the cache, maps fresh pages with other values
+over it, applies the kernel through the cache again, and reports whether the output was served stale. A churn
+test also checks every result bit for bit across fresh arrays of varying sizes. In this session the churn saw
+6 addresses, none of them backed by more than one object. That exercises nothing: XLA did not remap here.
 
 ## What it means
 
@@ -747,7 +766,8 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 
 1. **The hybrid's host traffic on `type1`**: 14.1 of 39.6 s at `2^24` (§17). A `jax.ffi` call giving the
    kernel XLA's own buffers would remove it. Those buffers are page-aligned and Metal wraps them in place (§18),
-   but wrapping costs 5.4 ms per 256 MiB, unless a cache can safely skip it. The matvec is not rebuilt on it.
+   but 3.8 ms per 256 MiB after submit is paid per new buffer object. A cache could skip it
+   only if a remap is detected, which `remap_test` checks on the device. The matvec is not rebuilt on it.
 2. **`rest`, now the largest stage** (§11). §15 measured the vector operations: float64 emulated on the GPU
    is 2.95–3.79× JAX's CPU at `2^24` and 1.3–1.8× at `2^22`, which bounds a port at about 2.7× `pairs` on
    `type1` `2^24`. Building one is the second solver implementation CLAUDE.md warns against, and pays

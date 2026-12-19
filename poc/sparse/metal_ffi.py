@@ -10,11 +10,19 @@ its sign bit: exact, and checked bit for bit.
 Arms, timed interleaved in a shuffled order per round, on complex128 ``(width, N)`` arrays inside ``jax.jit``:
 
 * ``nocopy`` -- the FFI call wrapping XLA's buffers in place;
+* ``cached`` -- ``nocopy`` keeping each wrapped buffer across calls, keyed by address and reused only while
+  the same VM object (``mach_vm_region_recurse``'s ``object_id``) backs it, so a remapped address is rewrapped;
 * ``copy`` -- the same call copying into fresh Metal buffers and back, as the MLX path does;
 * ``probe`` -- the FFI call copying input to output on the CPU, no GPU: it reports the buffers' alignment
   wherever there is no Metal device, and times the FFI dispatch plus one copy;
 * ``callback`` -- ``jax.pure_callback`` with an identity host function: the round trip alone, no GPU work;
 * ``cpu`` -- ``-x`` in XLA on the CPU: one memory pass, the floor.
+
+Three hazard checks follow, since a cache keyed by address would serve stale pages if XLA freed a buffer and
+the address came back over other memory. ``remap_check`` watches VM object ids across remaps with nothing
+holding the old memory. A churn test calls ``cached`` (``probe`` without a device) on fresh arrays of varying
+sizes, freeing each, and checks every result bit for bit. ``remap_test`` maps fresh pages over memory the
+cache has wrapped, inside the library, and reports whether the next call was served stale; it needs a device.
 
 Each FFI call also reports its buffers' addresses (and modulo the page size), and the ``nocopy`` and ``copy``
 arms split their time into wrapping the buffers, submit-to-complete, and the GPU's own time. A size that is
@@ -74,18 +82,56 @@ def build():
     return lib
 
 
-jax.ffi.register_ffi_target(
-    "metal_negate", jax.ffi.pycapsule(ctypes.cdll.LoadLibrary(build()).MetalNegate), platform="cpu"
-)
+LIB = ctypes.cdll.LoadLibrary(build())
+jax.ffi.register_ffi_target("metal_negate", jax.ffi.pycapsule(LIB.MetalNegate), platform="cpu")
+
+
+def remap_check():
+    """Whether memory mapped afresh over one address gets a new VM object id, with nothing holding the old."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_long,
+    ]
+    LIB.MetalFfiObject.restype = ctypes.c_uint64
+    LIB.MetalFfiObject.argtypes = [ctypes.c_void_p]
+    size, rw, anon, fixed = (
+        4 * os.sysconf("SC_PAGE_SIZE"),
+        0x3,
+        0x1002,
+        0x10,
+    )  # PROT_READ|WRITE, MAP_ANON|PRIVATE
+    seen = []
+    addr = None
+    for _ in range(3):
+        addr = libc.mmap(addr, size, rw, anon | (fixed if addr else 0), -1, 0)
+        ctypes.memset(addr, 1, size)  # touched, so the region has an object
+        seen.append(LIB.MetalFfiObject(addr))
+    libc.munmap(ctypes.c_void_p(addr), ctypes.c_size_t(size))
+    distinct = 0 not in seen and len(set(seen)) == len(seen)
+    print(
+        f"remap ids, nothing holding the old memory: {seen} at one address:"
+        f" {'all distinct' if distinct else 'an id recurred, so an id alone cannot prove the same memory'}",
+        flush=True,
+    )
+
+
+remap_check()
 
 
 def metal_negate(x, nocopy):
-    out = (jax.ShapeDtypeStruct(x.shape, x.dtype), jax.ShapeDtypeStruct((8,), jnp.float64))
+    out = (jax.ShapeDtypeStruct(x.shape, x.dtype), jax.ShapeDtypeStruct((12,), jnp.float64))
     return jax.ffi.ffi_call("metal_negate", out)(x, nocopy=np.int64(nocopy))
 
 
 ARMS = {
     "nocopy": jax.jit(lambda x: metal_negate(x, 1)),
+    "cached": jax.jit(lambda x: metal_negate(x, 3)),
     "copy": jax.jit(lambda x: metal_negate(x, 0)),
     "probe": jax.jit(lambda x: metal_negate(x, 2)),
     "callback": jax.jit(
@@ -155,6 +201,8 @@ def measure(width, log2, extra=0):
                 if arm == "probe"
                 else f"wrap {med(4):.3f}, submit-to-complete {med(5):.3f}, GPU {med(1):.3f} ms; "
             )
+            if arm == "cached":
+                split += f"hits {int(r[:, 8].sum())} input / {int(r[:, 9].sum())} output; "
             note = (
                 f"  ({split}{len(np.unique(r[:, 6]))} input / {len(np.unique(r[:, 7]))} output addresses"
                 f" over {len(r)} calls)"
@@ -173,3 +221,62 @@ for log2 in options.log2_sizes:
     for width in options.widths:
         measure(width, log2)
 measure(1, options.log2_sizes[0], extra=1)  # not a whole number of pages: nocopy must refuse it
+
+
+def churn(rounds=60):
+    """Fresh arrays of varying size through ``cached``, each freed after: every result must be exact."""
+    rng = np.random.default_rng(3)
+    for arm in ("cached", "probe"):
+        fn, stats, objects = ARMS[arm], {"calls": 0, "wrong": 0, "hits": 0}, {}
+        try:
+            for _ in range(rounds):
+                n = int(rng.choice([1 << 18, 1 << 19, 1 << 20, 3 << 18]))
+                x = jnp.asarray(rng.standard_normal(n) + 1j * rng.standard_normal(n))
+                y, info = call(fn, x)
+                stats["calls"] += 1
+                stats["wrong"] += not check(arm, x, y)
+                stats["hits"] += int(info[8] + info[9])
+                for addr, obj in ((info[6], info[10]), (info[7], info[11])):
+                    objects.setdefault(addr, set()).add(obj)
+                del x, y
+        except jax.errors.JaxRuntimeError as exc:
+            print(f"\nchurn {arm}: FAILED: {str(exc).splitlines()[0][:160]}", flush=True)
+            continue
+        multi = sum(len(v) > 1 for v in objects.values())
+        known = all(-1 not in v for v in objects.values())
+        print(
+            f"\nchurn {arm}: {stats['calls']} calls, {stats['wrong']} wrong, {stats['hits']} cache hits;"
+            f" {len(objects)} addresses, {multi} seen backed by more than one VM object"
+            f" (objects {'always known' if known else 'sometimes unknown'})",
+            flush=True,
+        )
+        break  # the device arm ran: the probe adds nothing
+
+
+churn()
+
+
+def remap_test():
+    """The cache's hazard on the device: a remapped address must be rewrapped, never served stale."""
+    LIB.MetalFfiRemapTest.restype = ctypes.c_int64
+    LIB.MetalFfiRemapTest.argtypes = [ctypes.POINTER(ctypes.c_double)]
+    result = (ctypes.c_double * 4)()
+    status = LIB.MetalFfiRemapTest(result)
+    if status != 0:
+        print(f"\nremap test: not run, status {status} (-1: no Metal device)", flush=True)
+        return
+    first, second, correct, same = (bool(v) for v in result)
+    if correct and not second:
+        verdict = "SAFE: the remap was detected and rewrapped"
+    elif correct:
+        verdict = "hit, yet correct: the wrapped buffer follows the address"
+    else:
+        verdict = "UNSAFE: the cache served the old pages"
+    print(
+        f"\nremap test: first call hit {first}, after remap hit {second}, output correct {correct},"
+        f" VM object id unchanged {same}: {verdict}",
+        flush=True,
+    )
+
+
+remap_test()
