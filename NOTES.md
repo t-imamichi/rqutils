@@ -2434,8 +2434,8 @@ imaginary parts on CUDA only: GH200 2.5–17.9× per iteration, no temp cost, ev
 ### sqd `"pairs"` in MLX: the CPU baseline is set, the GPU arms are unrun (2026-12-19)
 
 M5 Max CPU, matvec only: JAX f64 `"pairs"` 2.9–24 ns/state, f32 a further 1.07–1.32×; legacy `"ell"` 0.69–1.07×
-`"pairs"` at f64, 1.23× on `type2` at f32. The MLX f32 arms (scatter, ELL ops, a pull-style Metal kernel) are
-checked against a numpy stand-in only: no session has yet reached the Metal device. `poc/sparse/mlx-pairs.md` §1, §2
+`"pairs"` at f64, 1.23× on `type2` at f32. The MLX arms (f32 scatter, ELL ops, a pull-style Metal kernel in f32 and df64)
+are checked against a numpy stand-in only, df64 at 6.5e-15 to 2.0e-14: no session has yet reached the Metal device. `poc/sparse/mlx-pairs.md` §1, §2
 
 ## Warm starts, collectives and the eigenpair check (2026-09)
 

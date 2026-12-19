@@ -18,7 +18,11 @@ Arms (``--arms``):
 * ``mlxell`` -- the same buckets in MLX ops, split ``float32``, a real multiply for the real-group set;
 * ``mlxk``   -- a Metal kernel, one thread per row pulling its row's entries (CSR order, no atomics,
   one write per row), split ``float32``;
-* ``mlxkd``  -- ``mlxk`` with rows ordered by degree, so a SIMD group's threads share a trip count.
+* ``mlxkd``  -- ``mlxk`` with rows ordered by degree, so a SIMD group's threads share a trip count;
+* ``mlxk64`` / ``mlxkd64`` -- ``mlxk`` / ``mlxkd`` in double-float (df64): each value an unevaluated sum
+  of two ``float32`` words, TwoSum/TwoProd arithmetic with ``fma``, about 48 bits. Compiled with
+  ``#pragma METAL fp math_mode(safe)``, retried without it if that fails to compile; fast math may
+  reassociate TwoSum away, which reads as an ``err=`` near 1e-7 instead of 1e-14.
 
 MLX arms run on ``--mlx-device`` (``gpu`` by default, unchunked: one scatter over every entry). Arms are
 interleaved per round, and each reports min/median ns/state and its max error relative to ``jax64``;
@@ -27,7 +31,7 @@ interleaved per round, and each reports min/median ns/state and its max error re
 MLX is not a dependency and needs a Metal device. Without one the MLX arms are skipped with a warning.
 
 Run: uv run --with mlx python poc/sparse/mlx_pairs.py [--patterns type1 type2] [--log2-sizes 17 21]
-     [--arms jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd] [--rounds 25]
+     [--arms jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64] [--rounds 25]
 """
 
 import argparse
@@ -61,7 +65,8 @@ parser.add_argument("--num-qubits", type=int, default=60)
 parser.add_argument("--patterns", nargs="+", default=["type1", "type2"])
 parser.add_argument("--delta", type=float, default=0.5)
 parser.add_argument("--log2-sizes", type=int, nargs="+", default=[17, 21])
-ARMS = ["jax64", "jax32", "mlx", "mlxs", "mlxr", "jell64", "jell32", "mlxell", "mlxk", "mlxkd"]
+ARMS = ["jax64", "jax32", "mlx", "mlxs", "mlxr", "jell64", "jell32", "mlxell"]
+ARMS += ["mlxk", "mlxkd", "mlxk64", "mlxkd64"]
 parser.add_argument("--arms", nargs="+", default=ARMS, choices=ARMS)
 parser.add_argument("--rounds", type=int, default=25, help="interleaved timed rounds per arm")
 parser.add_argument("--warmup", type=int, default=3)
@@ -204,6 +209,68 @@ ROW_SOURCE = """
 """
 
 
+DF64_HEADER = """
+struct df { float hi; float lo; };
+inline df two_sum(float a, float b) {
+    float s = a + b, bb = s - a;
+    return {s, (a - (s - bb)) + (b - bb)};
+}
+inline df quick_two_sum(float a, float b) {
+    float s = a + b;
+    return {s, b - (s - a)};
+}
+inline df df_add(df a, df b) {
+    df s = two_sum(a.hi, b.hi), t = two_sum(a.lo, b.lo);
+    s = quick_two_sum(s.hi, s.lo + t.hi);
+    return quick_two_sum(s.hi, s.lo + t.lo);
+}
+inline df df_mul(df a, df b) {
+    float p = a.hi * b.hi;
+    return quick_two_sum(p, fma(a.hi, b.hi, -p) + (a.hi * b.lo + a.lo * b.hi));
+}
+inline df df_neg(df a) { return {-a.hi, -a.lo}; }
+"""
+
+DF64_SOURCE = """
+    uint t = thread_position_in_grid.x;
+    if (t >= N) return;
+    int r = order[t];
+    df dr = {d0rh[r], d0rl[r]}, di = {d0ih[r], d0il[r]};
+    df ar[2], ai[2];
+    for (int b = 0; b < 2; ++b) {
+        int q = 2 * r + b;
+        df xr = {vrh[q], vrl[q]}, xi = {vih[q], vil[q]};
+        ar[b] = df_add(df_mul(dr, xr), df_neg(df_mul(di, xi)));
+        ai[b] = df_add(df_mul(dr, xi), df_mul(di, xr));
+    }
+    int e = start[t];
+    int stop = e + degree[t];
+    for (; e < stop; ++e) {
+        df pr = {frh[e], frl[e]}, pm = {fih[e], fil[e]};
+        for (int b = 0; b < 2; ++b) {
+            int q = 2 * src[e] + b;
+            df yr = {vrh[q], vrl[q]}, yi = {vih[q], vil[q]};
+            ar[b] = df_add(ar[b], df_add(df_mul(pr, yr), df_neg(df_mul(pm, yi))));
+            ai[b] = df_add(ai[b], df_add(df_mul(pr, yi), df_mul(pm, yr)));
+        }
+    }
+    for (int b = 0; b < 2; ++b) {
+        int q = 2 * r + b;
+        orh[q] = ar[b].hi;
+        orl[q] = ar[b].lo;
+        oih[q] = ai[b].hi;
+        oil[q] = ai[b].lo;
+    }
+"""
+
+
+def df64(a):
+    """``a`` as two ``float32`` words, ``hi + lo``: about 48 of float64's 53 bits."""
+    a = np.ascontiguousarray(a, np.float64)
+    hi = a.astype(np.float32)
+    return hi, (a - hi).astype(np.float32)
+
+
 def row_layout(op, by_degree):
     """``(order, start, degree, src, f)``: both directions of ``op``'s pairs as CSR, rows in ``order``."""
     d0, i, j, d = op
@@ -241,9 +308,8 @@ def mlx_ell_arm(ell, vec, f32):
     for k in range(0, len(buckets), 3):
         rows, src, fac = (np.asarray(a) for a in buckets[k : k + 3])
         w = src.shape[-1]
-        live = np.any(
-            fac != 0, axis=-1
-        )  # size-class padding rows, all-zero: MLX need not pay for them
+        # Size-class padding rows are all-zero: MLX need not pay for them.
+        live = np.any(fac != 0, axis=-1)
         rows, src, fac = rows[live], src[live], fac[live]
         args += [mx.array(rows.ravel()), mx.array(src.reshape(-1, w)), f32(fac.real.reshape(-1, w))]
         kinds.append(np.iscomplexobj(fac))
@@ -280,11 +346,65 @@ def mlx_row_arm(op, vec, by_degree, f32):
     return thunk(fn, arrays), split_wrap
 
 
+def df64_kernel():
+    """The df64 row kernel, safe math mode first; ``None`` if neither form compiles."""
+    names = ["vrh", "vrl", "vih", "vil", "d0rh", "d0rl", "d0ih", "d0il"]
+    names += ["order", "start", "degree", "src", "frh", "frl", "fih", "fil"]
+    for pragma in ("#pragma METAL fp math_mode(safe)\n", ""):
+        kernel = mx.fast.metal_kernel(
+            name="pairs_rows_df64",
+            input_names=names,
+            output_names=["orh", "orl", "oih", "oil"],
+            source=DF64_SOURCE,
+            header=pragma + DF64_HEADER,
+        )
+        yield bool(pragma), kernel
+
+
+def mlx_row64_arm(op, vec, by_degree):
+    order, start, degree, src, f = row_layout(op, by_degree)
+    d0, n = op[0], len(op[0])
+    words = lambda a: [mx.array(w) for w in df64(a)]
+    arrays = words(vec.T.real) + words(vec.T.imag) + words(d0.real) + words(d0.imag)
+    arrays += [mx.array(a) for a in (order, start, degree, src)] + words(f.real) + words(f.imag)
+
+    def call(kernel):
+        return kernel(
+            inputs=arrays,
+            template=[("N", n)],
+            grid=(n, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n, 2)] * 4,
+            output_dtypes=[mx.float32] * 4,
+        )
+
+    def wrap(out):
+        rh, rl, ih, il = (np.asarray(o).astype(np.float64) for o in out)
+        return ((rh + rl) + 1j * (ih + il)).T
+
+    if "df64" not in KERNELS:  # MSL compiles at the first call: try each form there
+        for safe, kernel in df64_kernel():
+            try:
+                mx.eval(call(kernel))
+            except (RuntimeError, ValueError) as exc:
+                print(f"  df64 kernel, safe math {safe}: FAILED to compile: {exc}", flush=True)
+                continue
+            print(f"  df64 kernel compiled, safe math mode {safe}", flush=True)
+            KERNELS["df64"] = kernel
+            break
+        else:
+            raise RuntimeError("no df64 kernel form compiled")
+    kernel = KERNELS["df64"]
+    return thunk(lambda: call(kernel), []), wrap
+
+
 def mlx_arm(op, ell, vec, arm):
     """``(run, wrap)`` for an MLX arm: the thunk, and its output as a complex ``(2, N)`` array."""
     f32 = lambda a: mx.array(np.ascontiguousarray(a, np.float32))
     if arm in ("mlxk", "mlxkd"):
         return mlx_row_arm(op, vec, arm == "mlxkd", f32)
+    if arm in ("mlxk64", "mlxkd64"):
+        return mlx_row64_arm(op, vec, arm == "mlxkd64")
     if arm == "mlxell":
         return mlx_ell_arm(ell, vec, f32)
     d0, i, j, d = op
