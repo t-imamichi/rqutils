@@ -28,7 +28,8 @@ Arms (``--arms``):
   in ``long``. Integer arithmetic is exact and associative, so no compiler setting can change the result,
   and it is bit-reproducible. Accuracy is normwise; the output limbs are combined on the host, untimed;
 * ``mlxkal`` -- ``mlxkfx`` with an exponent per value, each row's products aligned to its largest before
-  the integer sum: correctly rounded, and the form a solver can use (``mlx-pairs.md`` §8);
+  the integer sum: float64-class (correctly rounded on the XXZ fixtures, ``mlx-pairs.md`` §15), and the
+  form a solver can use (§8);
 * ``mlxkdev`` -- ``mlxkal`` reading and writing raw f64 bits, its conversions on the device (§10).
 * ``mlxkdev1`` -- ``mlxkdev`` launched at width 1, one column per call: the solver's single matvecs (§12).
 

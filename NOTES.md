@@ -2434,9 +2434,9 @@ imaginary parts on CUDA only: GH200 2.5–17.9× per iteration, no temp cost, ev
 ### sqd `"pairs"` on an Apple GPU: 2.5× the CPU end to end at `type2` `2^21` (2026-12-19)
 
 M5 Max, MLX 0.33: `ground_locg` unchanged, its matvec an exponent-aligned integer Metal kernel converting f64
-on the device: correctly rounded, residual check passed, solve stage 3.0–3.7× `"pairs"` at `type2` `2^21` (2.5×
+on the device: float64-class (correctly rounded on these fixtures), residual check passed, solve stage 3.0–3.7× `"pairs"` at `type2` `2^21` (2.5×
 with the host build), 4.1–4.4× (2.5–2.7×) at `2^22`–`2^23`, 0.64–1.01× on `type1`. Global-scale fixed point did not
-converge. `poc/sparse/mlx-pairs.md` §9–§13
+converge. `poc/sparse/mlx-pairs.md` §9–§13, §15
 
 ## Warm starts, collectives and the eigenpair check (2026-09)
 

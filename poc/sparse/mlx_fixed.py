@@ -85,7 +85,8 @@ def row_layout(d0, i, j, d):
     """``(start, degree, src, f)``: each row's entries, both directions of every pair then its diagonal.
 
     A counting placement with one unstable sort, of ``j`` (and of ``i`` only if unsorted). Order within a row
-    differs from a stable sort's, which no kernel here can see: each sums its row exactly in integers.
+    differs from a stable sort's, which no kernel here can see: each rounds every product on its own, then
+    sums integers.
     """
     n = len(d0)
     m = len(i)
@@ -174,6 +175,7 @@ class FixedMatvec:
 
 ALIGNED_HEADER = """
 // p = f * v for 27+26-bit limbs, shifted right by sh with rounding, added with sign into a[0..2].
+// Each limb rounds at its own weight: exact only while the bits shifted out are zero (mlx-pairs.md §15).
 inline void add_product(thread long* a, long fh, long fl, long vh, long vl, int sh, long sign) {
     if (sh > 110) return;  // below 2^-110 of the row's largest term
     long p[3] = {fh * vh, fh * vl + fl * vh, fl * vl};

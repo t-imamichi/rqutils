@@ -1,9 +1,10 @@
 # MLX sparse matvecs on an Apple GPU, and whole `sqd` solves with them
 
-`poc/sparse/mlx_pairs.py` (matvec only), `poc/sparse/mlx_solve.py` (whole solves) and their shared kernels in
+`poc/sparse/mlx_pairs.py` (matvec only), `poc/sparse/mlx_solve.py` (whole solves), `poc/sparse/mlx_vecops.py`
+(the solver's vector operations) and their shared kernels in
 `poc/sparse/mlx_fixed.py`; Apple M5 Max (18 CPU cores, 40 GPU cores, 64 GiB), jax 0.12.1 on the CPU, mlx
 0.33.0 on the GPU, 2026-12-19. The session that wrote the scripts could not open the Metal device
-(`MTLCopyAllDevices()` returned none), so §1–§3, §5, §8, §10 and §12's MLX checks ran against a numpy stand-in kept
+(`MTLCopyAllDevices()` returned none), so §1–§3, §5, §8, §10, §12, §14 and §15's MLX checks ran against a numpy stand-in kept
 in `/tmp`, uncommitted. Every GPU number is the user's run from their own terminal: §4 at `d931f01`, §6 at
 `dff0f61` (which did not reproduce §4, after which the timing loop changed), §7 two runs at `d3e3fe2`, §9 at
 `70f39cf`, §11 at `b994af9`, §12 at `92f064d` and `b1e2696`, §13 at `17f661b`.
@@ -271,10 +272,12 @@ relative to itself, so its error lies largely along `x`, where θ absorbs it; th
 uniform noise across all N components, which lands in the residual. That fits both measurements, but no
 experiment has isolated it. The way to judge a kernel here is the solve, not the matvec error.
 
-**The exponent-aligned kernel (`mlxkal`, `mlx_fixed.AlignedMatvec`) is correctly rounded and leaves the
+**The exponent-aligned kernel (`mlxkal`, `mlx_fixed.AlignedMatvec`) is float64-class and leaves the
 trajectory unchanged.** Each value carries its own exponent next to its 53-bit mantissa limbs. Each row first
 finds its largest product exponent, then sums every product, shifted to it with rounding, in integers.
-Against the exact reference it is 0.00 eps in all four cells, so the exact sum is rounded once at the end.
+Against the exact reference it is 0.00 eps in all four cells. That normwise figure does not show
+per-element rounding: per element it is correctly rounded on these fixtures, but only because the XXZ
+factors have short mantissas, and with general factors it is float64-class (§15).
 Through the solver it took exactly `pairs`' iteration counts, 43 and 61, with eigenvalues within 5.3e-15 of
 `pairs`' and 1.6e-14 of `hproj` + `eigsh`. Equal iteration counts are the test CLAUDE.md asks for when a
 change must not alter the solve. It keeps the integer kernel's properties: exact accumulation, no
@@ -294,7 +297,7 @@ jax64 mlxk mlxk64 mlxkal`.
 
 **Correctness holds on the GPU.** `aligned` converged in every cell to within 5.3e-15 of `pairs`' eigenvalue,
 at `pairs`' iteration count in three cells (105, 120, 147) and one more in the fourth (105 against 106, `type2`
-`2^17`). It is not bit-identical: a correctly rounded matvec is not f64's, so the trajectories may part by an
+`2^17`). It is not bit-identical: a matvec rounding differently from f64's lets the trajectories part by an
 iteration. `fixed` failed in three of four cells, unconverged at 1000 iterations; at `type2` `2^17` it
 converged in 98. That confirms §8's stand-in result on the device.
 
@@ -533,13 +536,68 @@ If the GPU runs' build differences fall by these ratios, `type2`'s end-to-end ra
 at `2^21`, 3.1× at `2^22` and 2.9× at `2^23`, against 2.53×, 2.69× and 2.46×. That is a projection, not a
 measurement.
 
+## 15. Float64 vector operations on the GPU, and what "correctly rounded" held for
+
+`poc/sparse/mlx_vecops.py` asks whether the solver's own vector work, `rest` (§11–§13), would run faster on
+the GPU, the measurement CLAUDE.md asks for before a second solver implementation. MLX's GPU has no
+float64, and the solver cannot use float32 or double-float (CLAUDE.md, "Reduced precision in `ground_locg`").
+So float64 is emulated in integers, on complex128 vectors resident on the device as raw f64 words, for the
+two operations `rest` is made of:
+
+- **`axpy`, `y + a·x`**, summed as the matvec kernel sums a row: `DEVICE_HEADER`'s `add_product`, then
+  `assemble`.
+- **`axpyx`**: the same, with each product formed exactly in 128 bits and shifted whole.
+- **`dot`, `⟨x|y⟩`**: each thread adds its strided share of 128-bit exact products at a running maximum
+  exponent, a second kernel adds 256 partials per thread, and the host sums the rest exactly with
+  `math.fsum` and rounds once.
+
+The arms are `jax64` (jitted, on the CPU), `mlx32` (MLX's native complex64: the bandwidth ceiling, at
+float32 accuracy) and `mlxf64`.
+
+**The stand-in's exact check** (512 elements, `fractions.Fraction` reference, worst error per component in
+ulps of the exact value, and how many components are not correctly rounded):
+
+| data | `axpy` | `axpyx` | `dot`, re / im | numpy's `vdot` |
+| --- | --- | --- | --- | --- |
+| random | 2048 ulp, 200 of 1024 | 0.5 ulp, 0 | 0.19 / 0.04 ulp | 0.81 / 1.04 ulp |
+| `y ≈ −a·x` | 8.8e12 ulp, 826 of 1024 | 0.5 ulp, 0 | | |
+| magnitudes over 2^-60..2^0 | 11.5 ulp, 229 of 1024 | 0.5 ulp, 0 | 0.01 / 0.36 ulp | 1.99 / 1.64 ulp |
+
+**`add_product` is float64-class, not correctly rounded.** It shifts each of a product's three limbs by `sh`,
+rounding at the limb's own weight, so the top limb's rounding costs up to 2^51 units of 2^`emax`. Measured
+against the largest term, `axpy`'s error is 0.97–1.48 eps, against numpy's 0.65–1.53 for the same elements:
+the same class as plain float64. The ulp figures are large for numpy too wherever the terms cancel.
+The first `dot`, built on `add_product`, was off by 1.6e-14 to 8.4e-14 relative to `Σ|x_k y_k|` and is
+replaced by the 128-bit form above.
+
+**The matvec kernels share `add_product`, and they are correctly rounded on every fixture measured, for a
+reason that does not generalize.** Per element against the exact sum at `2^10` (2048 components each):
+
+| pattern, vector | library f64 `"pairs"` | `DeviceMatvec` |
+| --- | --- | --- |
+| `type1`, random | 5.5 ulp, 82 not correctly rounded | 0.5 ulp, 0 |
+| `type1`, ground state | 2.43 ulp, 63 | 0.5 ulp, 0 |
+| `type2`, random | 134 ulp, 806 | 0.5 ulp, 0 |
+| `type2`, ground state | 3.38 ulp, 605 | 0.5 ulp, 0 |
+
+The XXZ factors have short mantissas, so their low limb is zero and the limbs' shifted-out bits are zero:
+exact. A Hamiltonian with general coefficients would make the matvec float64-class, as `axpy` is. This
+changes no recorded solve, since all of them ran on these fixtures and passed the residual check. It
+does correct §8, §9 and "What it means", which called the kernel correctly rounded outright. `axpyx`'s
+128-bit form is the fix if correct rounding is wanted, at some cost in integer work. §14's bit-identity
+across layouts is unaffected: each product still rounds independently of order.
+
+**The decision rule.** If `mlxf64` is not at least about 3× `jax64` on both `axpy` and `dot` at `2^22`, a GPU
+port of the solver's vectors is dead, and Open 1 closes. GPU timings are pending:
+`mlx_vecops.py` at its defaults.
+
 ## What it means
 
 **With its matvec on this Apple GPU, an `sqd` solve's solve stage is 3.0–3.7× the library's CPU `"pairs"` at
 `type2` `2^21`, and 2.5× counting build and check, at the same accuracy and through the same checks** (§11,
 §12). The kernel that got there is the
-exponent-aligned integer one with its f64 conversions on the device (§10). It is correctly rounded,
-deterministic, and immune to compiler settings, and the solver around it is the library's own, unchanged.
+exponent-aligned integer one with its f64 conversions on the device (§10). It is float64-class (correctly
+rounded on every fixture measured, §15), deterministic, and immune to compiler settings, and the solver around it is the library's own, unchanged.
 
 Two earlier conclusions are superseded. §7 ranked the global-scale fixed-point kernel first, but a solve
 with it does not converge (§8, §9). And the matvec speedups of §4–§7 do not carry over to whole solves by
@@ -553,7 +611,7 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 
 ## Open
 
-1. **`rest`, now the largest stage** (§11). Moving the solver's vectors to the GPU needs f64-class vector
+1. **`rest`, now the largest stage** (§11), tested by §15's microbenchmark (GPU run pending). Moving the solver's vectors to the GPU needs f64-class vector
    arithmetic there (dot products and updates), which is the reduction-only use of df64 that §3's sources
    recommend, or an integer form. That is the second solver implementation CLAUDE.md warns against, so it
    needs a measurement of how much of `rest` is vector work and how much is callback dispatch first. It
@@ -600,5 +658,15 @@ arm is selected.
 | `--repeats` | 3 | timed solves per arm, alternating, after one untimed warm-up solve each |
 | `--oracle-log2` | 14 | largest size checked against `hproj` + `eigsh` |
 
-Both scripts load the kernels from `poc/sparse/mlx_fixed.py`. A solve that fails `_checked_eigval` is
+`poc/sparse/mlx_vecops.py` (§15), checked against its argparse:
+
+| flag | default | meaning |
+| --- | --- | --- |
+| `--log2-sizes` | `20 22 24` | vector lengths |
+| `--ops` | `axpy axpyx dot` | `y + a·x` as the matvec rounds, the same exact in 128 bits, and `⟨x|y⟩` |
+| `--arms` | `jax64 mlx32 mlxf64` | JAX float64 on the CPU, MLX complex64 on the GPU, emulated float64 on the GPU |
+| `--dot-threads` | 32768 | first-pass threads of the dot: a multiple of 256, with `N / it · 256 ≤ 2^18` |
+| `--rounds`, `--warmup`, `--inner` | 25, 3, 5 | as `mlx_pairs.py` |
+
+All three scripts load the kernels from `poc/sparse/mlx_fixed.py`. A solve that fails `_checked_eigval` is
 reported as `FAILED` with the error's first sentence, and the remaining arms still run.
