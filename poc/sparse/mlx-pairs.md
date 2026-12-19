@@ -505,6 +505,34 @@ The user's `mlx_solve.py --arms pairs device --log2-sizes 22 23` at `17f661b`, m
   `2^21`-sized data the argsort is 4.5 s of the setup's 5.0 s.
 - **`type1` stays at 0.93–0.97×** end to end, with `rest` at 66–68% of the solve.
 
+## 14. The row layout, built once with one unstable sort
+
+`mlx_fixed.row_layout` places each entry into its row by counting. Only `j` is sorted (and `i` only when it
+arrives unsorted), and the sort is unstable. `AlignedMatvec` no longer runs `FixedMatvec`'s whole build
+before its own. Order within a row differs from the stable sort's. No kernel here can see that: the
+aligned kernels find the row's largest exponent in a first pass and then round each product independently
+before an integer sum, and the global-scale one sums exact integers. On the stand-in, all three classes'
+outputs are bit-identical to the previous layout's for `(2, N)`, `(N,)` and real inputs at `type1` and `type2`
+`2^11`, and for `i` shuffled. The layouts do differ, so the comparison is not vacuous.
+
+`DeviceMatvec`'s host build, timed in this session on the real fixture (stand-in uploads are host copies),
+median of 3, the two interleaved:
+
+| pattern, N | entries | before | after | ratio |
+| --- | --- | --- | --- | --- |
+| `type1` `2^21` | 863,832 | 0.179 s | 0.095 s | 1.89× |
+| `type2` `2^21` | 9,914,099 | 1.688 s | 0.779 s | 2.17× |
+| `type2` `2^23` | 43,469,382 | 9.230 s | 3.607 s | 2.56× |
+
+The "before" column matches the GPU runs' build differences against `pairs` (1.8 s at `type2` `2^21`, 8.9 s
+at `2^23`, §12 and §13), so the stand-in measures the right thing. The 4× of §13's synthetic data does not
+carry over: a real `j` is partly ordered, which made the old stable sort cheaper. At `type2` `2^21`, 0.42 s
+of the remaining 0.78 s is the sort of `j`, 0.16 s the factors' limbs and 0.01 s the copies.
+
+If the GPU runs' build differences fall by these ratios, `type2`'s end-to-end ratio becomes about 2.8×
+at `2^21`, 3.1× at `2^22` and 2.9× at `2^23`, against 2.53×, 2.69× and 2.46×. That is a projection, not a
+measurement.
+
 ## What it means
 
 **With its matvec on this Apple GPU, an `sqd` solve's solve stage is 3.0–3.7× the library's CPU `"pairs"` at
@@ -535,9 +563,8 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 3. **Launches run 1.5–3.0× slower inside a solve than back to back**, because the GPU clocks down during the
    CPU's ~10 ms between them (§12). Worth at most 4.27× solve-stage at `type2` `2^21`, against 3.69×. The row
    kernel's threadgroup is also a fixed 256 and untuned.
-4. **The host build of the row layout**: 1.8–8.9 s at `type2` `2^21`–`2^23`, 21–23% of the call at the larger
-   two (§12, §13). Sorting only `j`, unstably (the row sum is exact, so entry order within a row cannot change
-   it), and building it once, measured 0.92 s against 2.41 s per layout on synthetic data. It is unbuilt.
+4. **The host build of the row layout** is 2.2–2.6× faster on `type2` (§14), awaiting a GPU run. What is
+   left is mostly the sort of `j`, which MLX's GPU `argsort` could take; that is untested.
 5. **`body()`'s single-column matvec** is padded to two columns in `fixed`/`aligned`, wasting a quarter
    of the kernel's work (§8). `device` runs it at width 1.
 6. The scatter, ELL and degree-ordered arms were not rerun under the new loop.

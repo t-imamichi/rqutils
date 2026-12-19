@@ -81,6 +81,32 @@ def pow2_above(*arrays):
     return 1.0 if peak == 0 else 2.0 ** (np.floor(np.log2(peak)) + 1)
 
 
+def row_layout(d0, i, j, d):
+    """``(start, degree, src, f)``: each row's entries, both directions of every pair then its diagonal.
+
+    A counting placement with one unstable sort, of ``j`` (and of ``i`` only if unsorted). Order within a row
+    differs from a stable sort's, which no kernel here can see: each sums its row exactly in integers.
+    """
+    n = len(d0)
+    m = len(i)
+    if np.any(i[1:] < i[:-1]):
+        order = np.argsort(i)
+        i, j, d = i[order], j[order], d[order]
+    di, dj = np.bincount(i, minlength=n), np.bincount(j, minlength=n)
+    degree = di + dj + 1
+    start = np.cumsum(degree) - degree
+    order = np.argsort(j)
+    js = j[order]
+    pos_i = start[i] + np.arange(m) - (np.cumsum(di) - di)[i]
+    pos_j = start[js] + di[js] + np.arange(m) - (np.cumsum(dj) - dj)[js]
+    src = np.empty(2 * m + n, np.int32)
+    f = np.empty(2 * m + n, np.complex128)
+    src[pos_i], f[pos_i] = j, d
+    src[pos_j], f[pos_j] = i[order], np.conj(d[order])
+    src[start + degree - 1], f[start + degree - 1] = np.arange(n), d0
+    return start.astype(np.int32), degree.astype(np.int32), src, f
+
+
 class FixedMatvec:
     """``op = (d0, i, j, d)``, the library's ``"pairs"`` entries, as the fixed-point row kernel.
 
@@ -89,20 +115,16 @@ class FixedMatvec:
     """
 
     def __init__(self, op):
-        d0, i, j, d = op
-        n = self.n = len(d0)
-        rows = np.arange(n, dtype=np.int32)
-        target = np.concatenate([i, j, rows])
-        perm = np.argsort(target, kind="stable")
-        src = np.concatenate([j, i, rows])[perm].astype(np.int32)
-        f = np.concatenate([d, np.conj(d), d0])[perm]
-        degree = np.bincount(target, minlength=n).astype(np.int32)
-        start = (np.cumsum(degree) - degree).astype(np.int32)
-        self.sf = pow2_above(f.real, f.imag)
-        limbs = [*fixed(f.real, self.sf), *fixed(f.imag, self.sf)]
-        self.op = [mx.array(a) for a in (start, degree, src, *limbs)]
+        self.n = len(op[0])
+        start, degree, src, f = row_layout(*op)
+        self.op = [mx.array(a) for a in (start, degree, src, *self.factors(f))]
         self.seconds = {"encode": 0.0, "kernel": 0.0, "decode": 0.0}
         self.columns = 0
+
+    def factors(self, f):
+        """The per-entry factors as the kernel's limb arrays."""
+        self.sf = pow2_above(f.real, f.imag)
+        return [*fixed(f.real, self.sf), *fixed(f.imag, self.sf)]
 
     def encode(self, vec2):
         """``(limbs, scale)`` for a complex ``(2, N)`` pair of columns, on the device."""
@@ -237,21 +259,8 @@ class AlignedMatvec(FixedMatvec):
     largest product exponent before an integer sum, so each component keeps float64's relative precision.
     """
 
-    def __init__(self, op):
-        super().__init__(op)
-        start, degree, src = self.op[:3]
-        d0, i, j, d = op
-        n = self.n
-        rows = np.arange(n, dtype=np.int32)
-        target = np.concatenate([i, j, rows])
-        perm = np.argsort(target, kind="stable")
-        f = np.concatenate([d, np.conj(d), d0])[perm]
-        self.op = [
-            start,
-            degree,
-            src,
-            *(mx.array(a) for a in (*floating(f.real), *floating(f.imag))),
-        ]
+    def factors(self, f):
+        return [*floating(f.real), *floating(f.imag)]
 
     def encode(self, vec2):
         v = np.ascontiguousarray(vec2.T)
