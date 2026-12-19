@@ -1,11 +1,12 @@
-# The `"pairs"` and `"ell"` matvecs in MLX against JAX on the CPU
+# MLX sparse matvecs on an Apple GPU, and whole `sqd` solves with them
 
-`poc/sparse/mlx_pairs.py`, Apple M5 Max (18 CPU cores, 40 GPU cores, 64 GiB), jax 0.12.1 on the CPU, mlx
-0.33.0 on the GPU, 2026-12-19. §1–§3 were written at `d931f01` by a session that could not open the Metal
-device (`MTLCopyAllDevices()` returned none), so its MLX checks ran against a numpy stand-in. §4 is the
-user's GPU run of the same script at `d931f01`, default arguments, from their own terminal; §6 a second
-run at `dff0f61` that did not reproduce §4's GPU times, after which the timing loop changed; §7 two runs
-under the new loop at `d3e3fe2`, which agree with each other and with §4's single-kernel times.
+`poc/sparse/mlx_pairs.py` (matvec only), `poc/sparse/mlx_solve.py` (whole solves) and their shared kernels in
+`poc/sparse/mlx_fixed.py`; Apple M5 Max (18 CPU cores, 40 GPU cores, 64 GiB), jax 0.12.1 on the CPU, mlx
+0.33.0 on the GPU, 2026-12-19. The session that wrote the scripts could not open the Metal device
+(`MTLCopyAllDevices()` returned none), so §1–§3, §5, §8 and §10's MLX checks ran against a numpy stand-in kept
+in `/tmp`, uncommitted. Every GPU number is the user's run from their own terminal: §4 at `d931f01`, §6 at
+`dff0f61` (which did not reproduce §4, after which the timing loop changed), §7 two runs at `d3e3fe2`, §9 at
+`70f39cf`, §11 at `b994af9`.
 
 ## The question
 
@@ -358,40 +359,64 @@ printed digit (1.96e-16 and 5.61e-16). The transcriptions and the stand-in live 
 What a GPU run will show is §9's breakdown without the conversions: `encode` becomes the upload of the raw
 words, and `decode` the download.
 
+## 11. The device conversions on the GPU: 3.0–3.4× at `type2` `2^21`, short of it on `type1`
+
+The user's runs at `b994af9`: `mlx_solve.py --arms pairs aligned device` and `mlx_pairs.py --arms jax64
+mlxkal mlxkdev`. Median seconds of one solve:
+
+| pattern, N | `pairs` | `device` | ratio | encode | kernel | decode | rest | iterations, `pairs` / `device` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `type1` `2^17` | 0.209 | 0.270 | 0.78× | 0.011 | 0.084 | 0.012 | 0.163 | 105 / 96 |
+| `type1` `2^21` | 3.497 | 3.697 | 0.95× | 0.205 | 0.844 | 0.217 | 2.416 | 120 / 120 |
+| `type2` `2^17` | 0.787 | 0.874 | 0.90× | 0.018 | 0.532 | 0.020 | 0.303 | 106 / 105 |
+| `type2` `2^21` | 22.686 | 6.610 | 3.43× | 0.284 | 2.436 | 0.290 | 3.601 | 147 / 147 |
+
+- **Correct in every cell.** Eigenvalues are within 3.6e-15 of `pairs`', and `sqd`'s independent residual
+  check passed. The iteration counts match in two cells and differ by 1 and 9 in the others. A correctly
+  rounded matvec is not f64's, so the trajectories can part, as §9 found for `aligned`.
+- **The conversions are gone**: `encode` + `decode` fell from 47.9 s to 0.57 s at `type2` `2^21`. What is
+  left is one upload and one download copy per call.
+- **The win is 3.0–3.4× at `type2` `2^21`.** This run's CPU arms were 10–20% slower than in earlier runs
+  (`pairs`' solve 22.7 s against §9's 20.2 s; `mlx_pairs.py`'s `jax64` 28.4 against 24.0 ns/state at
+  `type2` `2^21`), and against §9's `pairs` time the ratio is 3.05×. §9 predicted a ceiling of about 4.2×.
+- **`type1` stays short of `pairs`, as §9 predicted**: `rest` alone is 2.42 s, 69% of `pairs`' whole solve.
+- **`rest` is now the largest stage at `2^21`**: 54% of the solve on `type2` and 65% on `type1`. It is the
+  solver's own vector work in JAX on the CPU, plus callback dispatch.
+- **The kernel still runs slower inside the solve than in the benchmark.** 2.44 s for 510 columns is roughly
+  1.6× what `mlxkdev`'s 5.94 ms per two-column call would give. Allocating fresh buffers per call is the
+  likely cause; it is unmeasured.
+
+The matvec benchmark: `mlxkdev` costs 1.08–1.27× `mlxkal` for the on-device conversions, with identical errors
+(3.5e-16 to 7.9e-16), and is 5.71–10.0× `jax64` at `2^21`. At `type1` `2^17` both MLX arms were noisy (`mlxkal`'s
+min 2.39 against median 4.14 ns/state, 3 of 25 paired wins), at a size where a call takes about 0.5 ms.
+
 ## What it means
 
-**The matvec gate is passed at f64-class accuracy; the kernel to build on is the exponent-aligned one.**
-§7 ranked the global-scale fixed-point kernel first, 1.85–20.5× JAX's f64 `"pairs"` on the CPU and faster
-than df64 in every cell. That holds for the matvec, but §8 found it unusable in the solver: its error is
-uniform across components, and a solve with it did not converge. The exponent-aligned variant is correctly
-rounded, keeps the solver's iteration counts (within one, §9), and keeps the integer kernel's exactness and
-immunity to compiler settings. Its matvec is 1.4–9.8× JAX's f64 one, but **a whole solve with it is 0.08–0.38×
-`pairs`, because the host converts f64 to limbs and back on every call** (§9). Even with free conversions
-the solver's own vector work caps the win, at about 4.2× on `type2` `2^21` and 1.1× on `type1`, where the
-matvec is already a small share of `pairs`' solve. So the matvec is no longer the question; the
-conversions are, and after them the solver's vectors. f32 is faster still, but it gives a 1e-7
-matvec, which the repo has closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`"). That reverses the
-premise of the deleted MLX port, though not its measurement: the port's 1.85× loss was per iteration of
-the whole solver at small `N` with a dense matvec, and nothing here has run a solver.
+**A whole `sqd` solve with its matvec on this Apple GPU is 3.0–3.4× the library's CPU `"pairs"` at `type2`
+`2^21`, at the same accuracy and through the same checks** (§11). The kernel that got there is the
+exponent-aligned integer one with its f64 conversions on the device (§10). It is correctly rounded,
+deterministic, and immune to compiler settings, and the solver around it is the library's own, unchanged.
 
-What a whole solve would need, and what is unmeasured:
+Two earlier conclusions are superseded. §7 ranked the global-scale fixed-point kernel first, but a solve
+with it does not converge (§8, §9). And the matvec speedups of §4–§7 do not carry over to whole solves by
+themselves: host conversions first cost 73–90% of the solve (§9), and after they moved to the device the
+solver's own vector work became the cap.
 
-- **The solver's vector work on the GPU in df64 too**, or a hybrid. `ground_locg`'s dot products and
-  updates are O(N) per iteration over about 7 vectors, unmeasured here; with the matvec 15× cheaper they
-  may become the larger cost, and converting `vec` to and from two-word form each matvec is a further O(N) pass. The
-  literature's advice (§3) is df64 in exactly these reductions, which is where its accuracy matters most.
-- **The per-iteration Python loop** MLX imposes, with no `while_loop`. At `2^21` a matvec is 1.5 ms, so
-  tens of microseconds of dispatch per op are a smaller share than they were in the old port.
-- **The host build** is the library's, unchanged; the CSR reordering adds one host sort.
+**Where it pays is set by the Hamiltonian.** On `type2`, with 4.7 entries per state, the matvec dominates
+`pairs`' solve and the GPU wins. On `type1`, with 0.4, the solver's vectors already dominate, and the
+hybrid is 0.78–0.95× `pairs`. f32 would be faster still, but it gives a 1e-7 matvec, which the repo has
+closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 
 ## Open
 
-1. **The device conversions on a GPU** (§10): `mlx_solve.py --arms pairs aligned device`, and
-   `mlx_pairs.py --arms jax64 mlxkal mlxkdev`. After them, `rest` is the cap: about 1.1× on `type1` and
-   4.2× on `type2` at `2^21`.
-2. Sizes past `2^21`, toward spinchain's 20M, where `jax64` leaves cache and the GPU's bandwidth matters
-   more.
-3. The row kernel's threadgroup is a fixed 256 and untuned.
+1. **`rest`, now the largest stage** (§11). Moving the solver's vectors to the GPU needs f64-class vector
+   arithmetic there (dot products and updates), which is the reduction-only use of df64 that §3's sources
+   recommend, or an integer form. That is the second solver implementation CLAUDE.md warns against, so it
+   needs a measurement of how much of `rest` is vector work and how much is callback dispatch first.
+2. **Sizes past `2^21`**, toward spinchain's 20M: `mlx_solve.py --arms pairs device --log2-sizes 22 23 24`.
+   Whether the matvec's share of the solve, and so the ratio, grows with `N` is unmeasured.
+3. The row kernel's threadgroup is a fixed 256 and untuned, and it allocates fresh buffers every call,
+   the likely cause of its 1.6× gap to the benchmark inside a solve (§11).
 4. **`body()`'s single-column matvec** is padded to two columns in `fixed`/`aligned`, wasting a quarter
    of the kernel's work (§8). `device` runs it at width 1.
 5. The scatter, ELL and degree-ordered arms were not rerun under the new loop.
