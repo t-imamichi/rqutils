@@ -7,7 +7,8 @@
 (`MTLCopyAllDevices()` returned none), so §1–§3, §5, §8, §10, §12, §14 and §15's MLX checks ran against a numpy stand-in kept
 in `/tmp`, uncommitted. Every GPU number is the user's run from their own terminal: §4 at `d931f01`, §6 at
 `dff0f61` (which did not reproduce §4, after which the timing loop changed), §7 two runs at `d3e3fe2`, §9 at
-`70f39cf`, §11 at `b994af9`, §12 at `92f064d` and `b1e2696`, §13 at `17f661b`.
+`70f39cf`, §11 at `b994af9`, §12 at `92f064d` and `b1e2696`, §13 at `17f661b`, §15's GPU table after `a756c19`, §16 after
+`2cf1be7`.
 
 ## The question
 
@@ -587,15 +588,64 @@ does correct §8, §9 and "What it means", which called the kernel correctly rou
 128-bit form is the fix if correct rounding is wanted, at some cost in integer work. §14's bit-identity
 across layouts is unaffected: each product still rounds independently of order.
 
-**The decision rule.** If `mlxf64` is not at least about 3× `jax64` on both `axpy` and `dot` at `2^22`, a GPU
-port of the solver's vectors is dead, and Open 1 closes. GPU timings are pending:
-`mlx_vecops.py` at its defaults.
+**On the GPU the emulation is free at size, and the gate passes only at `2^24`.** The user's run of
+`mlx_vecops.py` at its defaults, after `a756c19`. Median ns/element, and the ratio to `jax64`:
+
+| N | `axpy` `jax64` / `mlx32` / `mlxf64` | `axpyx` `mlxf64` | `dot` `jax64` / `mlx32` / `mlxf64` |
+| --- | --- | --- | --- |
+| `2^20` | 0.558 / 0.269 / 0.685 (0.81×) | 0.777 (0.67×) | 0.829 / 0.350 / 1.252 (0.66×) |
+| `2^22` | 0.570 / 0.128 / 0.420 (1.36×) | 0.429 (1.31×) | 0.851 / 0.159 / 0.473 (1.80×) |
+| `2^24` | 0.473 / 0.075 / 0.160 (2.95×) | 0.160 (2.96×) | 0.737 / 0.101 / 0.194 (3.79×) |
+
+- **At `2^24` the integer work is hidden behind memory traffic.** `mlxf64` moves 300 GB/s on `axpy` (48
+  B/element) against `mlx32`'s 320 (24 B/element), and 165 against 158 GB/s on `dot`. `jax64` moves 101 and
+  43 GB/s. So the ratio is the bandwidth ratio, about 3×, and correct rounding (`axpyx`) costs nothing over
+  `axpy`.
+- **Below that, a fixed cost per call dominates.** `mlxf64` loses at `2^20` and reaches 1.3–1.8× at `2^22`,
+  short of §15's 3× gate at the size the gate named.
+- **Errors**: `mlxf64`'s are at float64's level in every cell (1.2e-16 to 2.2e-16 for `axpy`, 1.4e-17 to 3.6e-17
+  for `dot`, as `jax64`'s); `mlx32`'s are float32's.
+
+**What that bounds.** In §16's run, `rest` is 28.3 s of `type1` `2^24`'s 39.6 s solve. If a port ran it 3× faster
+and removed the copies, the solve would be about 15.9 s, 2.7× `pairs`. At 1.5× it would be 1.7×. On `type2`
+`2^24` the same arithmetic gives 8.4× and 6.4×, against the hybrid's measured 4.67×. These are ceilings, not
+estimates. They assume the port's kernels move as few bytes as XLA's fused CPU loops do, and that the
+matvec keeps its in-solve speed. A port issues one launch per operation, at a fixed cost each, and at
+`2^22` that cost already halves the per-operation ratio.
+
+## 16. The new row layout on the GPU, `2^21` to `2^24`
+
+The user's `mlx_solve.py --arms pairs device --log2-sizes 21 22 23 24`. The run prints the per-width lines,
+and its build differences are §14's ratios smaller, so it ran §14's layout; its exact commit was not
+recorded. Median seconds; "before" is the build difference in §12 and §13, and at `2^24` in an earlier run
+of the old layout:
+
+| pattern, N | solve ratio | end-to-end ratio | build difference, now / before | iterations |
+| --- | --- | --- | --- | --- |
+| `type1` `2^21` | 0.97× | 0.96× | 0.09 s | 120 / 120 |
+| `type1` `2^22` | 1.00× | 0.98× | 0.18 / 0.49 s | 126 / 126 |
+| `type1` `2^23` | 1.06× | 1.02× | 0.42 / 0.93 s | 103 / 102 |
+| `type1` `2^24` | 1.09× | 1.05× | 1.50 / 2.18 s | 167 / 167 |
+| `type2` `2^21` | 3.98× | 2.98× | 0.77 / 1.80 s | 147 / 147 |
+| `type2` `2^22` | 4.24× | 2.89× | 1.77 / 4.09 s | 129 / 129 |
+| `type2` `2^23` | 5.53× | 3.63× | 4.11 / 8.92 s | 124 / 124 |
+| `type2` `2^24` | 4.67× | 3.44× | 9.32 / 23.38 s | 195 / 195 |
+
+- **Correct in every cell**: eigenvalues within 3.6e-15 of `pairs`', the residual check passed, iteration
+  counts equal except one off by 1.
+- **The build difference fell 2.2–2.5× on `type2`**, as §14 measured on the host. That takes `type2`'s
+  end-to-end ratio from 2.46–2.69× (§13) to 2.9–3.6×.
+- **`type2` `2^23`'s 5.53× is flattered.** Its `pairs` solve took 106.4 s, against 77.5 and 85.8 s in earlier
+  runs. Against 85.8 s it would be 4.46×. `2^24` (275 s, 290 s before) is consistent.
+- **`type2` `2^24` is 4.67× in the solve and 3.44× end to end**, at 16.8M states, the size closest to
+  spinchain's 20M.
+- **`type1` reaches 1.05× end to end at `2^24`**, and stays within 4% of 1× elsewhere.
 
 ## What it means
 
-**With its matvec on this Apple GPU, an `sqd` solve's solve stage is 3.0–3.7× the library's CPU `"pairs"` at
-`type2` `2^21`, and 2.5× counting build and check, at the same accuracy and through the same checks** (§11,
-§12). The kernel that got there is the
+**With its matvec on this Apple GPU, an `sqd` solve's solve stage is 4.0–5.5× the library's CPU `"pairs"` on
+`type2` from `2^21` to `2^24`, and 2.9–3.6× counting build and check (the top of each against one slow CPU run), at the same accuracy and through the same
+checks** (§16; 3.0–3.7× and 2.5× at `2^21` before §14's row layout, §11 and §12). The kernel that got there is the
 exponent-aligned integer one with its f64 conversions on the device (§10). It is float64-class (correctly
 rounded on every fixture measured, §15), deterministic, and immune to compiler settings, and the solver around it is the library's own, unchanged.
 
@@ -611,7 +661,10 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 
 ## Open
 
-1. **`rest`, now the largest stage** (§11), tested by §15's microbenchmark (GPU run pending). Moving the solver's vectors to the GPU needs f64-class vector
+1. **`rest`, now the largest stage** (§11). §15 measured the vector operations: float64 emulated on the GPU
+   is 2.95–3.79× JAX's CPU at `2^24` and 1.3–1.8× at `2^22`, which bounds a port at about 2.7× `pairs` on
+   `type1` `2^24`. Building one is the second solver implementation CLAUDE.md warns against, and pays
+   only from about `2^24`. Moving the solver's vectors to the GPU needs f64-class vector
    arithmetic there (dot products and updates), which is the reduction-only use of df64 that §3's sources
    recommend, or an integer form. That is the second solver implementation CLAUDE.md warns against, so it
    needs a measurement of how much of `rest` is vector work and how much is callback dispatch first. It
