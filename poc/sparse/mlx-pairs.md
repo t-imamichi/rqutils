@@ -390,7 +390,7 @@ The matvec benchmark: `mlxkdev` costs 1.08–1.27× `mlxkal` for the on-device c
 (3.5e-16 to 7.9e-16), and is 5.71–10.0× `jax64` at `2^21`. At `type1` `2^17` both MLX arms were noisy (`mlxkal`'s
 min 2.39 against median 4.14 ns/state, 3 of 25 paired wins), at a size where a call takes about 0.5 ms.
 
-## 12. The launch mix, and reusing the upload buffer
+## 12. The launch mix, buffer reuse, and launches that run slower inside a solve
 
 `mlx_solve.py` now splits `kernel` by launch width, and the stand-in (§2) gives the mix exactly: **69
 width-1 launches plus one per iteration, and one width-2 launch per iteration**. That's the prefilter's
@@ -428,12 +428,44 @@ already recycles freed buffers. On the stand-in `reuse` gives the same eigenvalu
 `device`, and its in-place path is the one taken. Since `encode` + `decode` were 0.57 s at `type2` `2^21`,
 that bounds what it can save there unless allocation also hides in `kernel`.
 
-The solve run, `mlx_solve.py --arms pairs device reuse`, is pending.
+**Reuse saves the decode copy and nothing else.** The user's `mlx_solve.py --arms pairs device reuse` at
+`92f064d`, median seconds:
+
+| pattern, N | `pairs` | `device` | `reuse` | `device` encode / decode | `reuse` encode / decode | `device` build − `pairs` build |
+| --- | --- | --- | --- | --- | --- | --- |
+| `type1` `2^17` | 0.259 | 0.407 | 0.393 | 0.014 / 0.014 | 0.014 / 0.001 | 0.009 |
+| `type1` `2^21` | 4.845 | 4.813 | 4.804 | 0.257 / 0.286 | 0.321 / 0.006 | 0.177 |
+| `type2` `2^17` | 0.932 | 0.899 | 0.859 | 0.015 / 0.026 | 0.014 / 0.003 | 0.070 |
+| `type2` `2^21` | 24.083 | 6.519 | 6.470 | 0.275 / 0.319 | 0.288 / 0.007 | 1.798 |
+
+`decode` falls to almost nothing, but `encode` does not move: writing the upload in place is one copy, as
+`mx.array` is. The whole solve changes by 0.1–4.4%, inside the run-to-run noise (`type1` `2^21`'s `reuse`
+kernel stage rose 0.33 s while its solve did not). Eigenvalues and iteration counts match `device` in every
+cell, and `pairs` within 3.6e-15.
+
+**Every launch runs slower inside the solve, at both widths and with or without reuse.** Per-launch
+time in `device`'s solve over `mlx_pairs.py`'s:
+
+| pattern, N | width 2 | width 1 |
+| --- | --- | --- |
+| `type1` `2^17` | 2.05× | 1.66× |
+| `type1` `2^21` | 1.84× | 2.49× |
+| `type2` `2^17` | 2.17× | 1.68× |
+| `type2` `2^21` | 1.41× | 1.53× |
+
+So it is neither the launch mix nor host allocation. The idle-GPU hypothesis predicts exactly this per-launch
+slowdown, and `mlx_pairs.py --gap-ms` now tests it by sleeping, untimed, before every timed call. That
+test is not yet run.
+
+**The build is not free either.** `device`'s build costs 1.8 s more than `pairs`' at `type2` `2^21`: the
+host CSR layout and its upload. Counting build, solve and check, that cell is 2.53× (`reuse` 2.56×), against
+3.69× for the solve stage alone. This run's `pairs` solve, 24.1 s, was again slower than §9's 20.2 s.
 
 ## What it means
 
-**A whole `sqd` solve with its matvec on this Apple GPU is 3.0–3.4× the library's CPU `"pairs"` at `type2`
-`2^21`, at the same accuracy and through the same checks** (§11). The kernel that got there is the
+**With its matvec on this Apple GPU, an `sqd` solve's solve stage is 3.0–3.7× the library's CPU `"pairs"` at
+`type2` `2^21`, and 2.5× counting build and check, at the same accuracy and through the same checks** (§11,
+§12). The kernel that got there is the
 exponent-aligned integer one with its f64 conversions on the device (§10). It is correctly rounded,
 deterministic, and immune to compiler settings, and the solver around it is the library's own, unchanged.
 
@@ -444,7 +476,7 @@ solver's own vector work became the cap.
 
 **Where it pays is set by the Hamiltonian.** On `type2`, with 4.7 entries per state, the matvec dominates
 `pairs`' solve and the GPU wins. On `type1`, with 0.4, the solver's vectors already dominate, and the
-hybrid is 0.78–0.95× `pairs`. f32 would be faster still, but it gives a 1e-7 matvec, which the repo has
+hybrid's solve stage is 0.64–1.01× `pairs`' (§11, §12). f32 would be faster still, but it gives a 1e-7 matvec, which the repo has
 closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 
 ## Open
@@ -455,12 +487,14 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
    needs a measurement of how much of `rest` is vector work and how much is callback dispatch first.
 2. **Sizes past `2^21`**, toward spinchain's 20M: `mlx_solve.py --arms pairs device --log2-sizes 22 23 24`.
    Whether the matvec's share of the solve, and so the ratio, grows with `N` is unmeasured.
-3. The row kernel's threadgroup is a fixed 256 and untuned. Inside a solve it runs 1.5× slower than the
-   benchmark's launches predict (§12), which the launch mix does not explain. Allocation (the `reuse` arm)
-   and the GPU idling between launches are the candidates, and neither is measured.
-4. **`body()`'s single-column matvec** is padded to two columns in `fixed`/`aligned`, wasting a quarter
+3. **Launches run 1.4–2.5× slower inside a solve than back to back** (§12), not from the launch mix or host
+   allocation. The idle-GPU test is `mlx_pairs.py --arms mlxkdev mlxkdev1 --gap-ms 10`. The row kernel's
+   threadgroup is also a fixed 256 and untuned.
+4. **The host build of the row layout**: 1.8 s at `type2` `2^21`, taking the end-to-end ratio from 3.69× to
+   2.53× (§12). Building it from the sorted pairs on the device is unbuilt.
+5. **`body()`'s single-column matvec** is padded to two columns in `fixed`/`aligned`, wasting a quarter
    of the kernel's work (§8). `device` runs it at width 1.
-5. The scatter, ELL and degree-ordered arms were not rerun under the new loop.
+6. The scatter, ELL and degree-ordered arms were not rerun under the new loop.
 
 ## The script
 
@@ -476,6 +510,7 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 | `--rounds` | 25 | interleaved timed rounds per arm |
 | `--warmup` | 3 | untimed calls per arm before any timing |
 | `--inner` | 5 | back-to-back calls per timed sample, after one untimed call per arm per round |
+| `--gap-ms` | 0 | untimed sleep before each timed call; 0 times the `--inner` calls back to back |
 | `--mlx-device` | `gpu` | `gpu` or `cpu`, MLX's device for its arms |
 | `--oracle-log2` | 15 | largest size at which `jax64` is checked against `hproj` |
 

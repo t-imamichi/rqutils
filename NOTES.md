@@ -2431,11 +2431,11 @@ over the complex carry per scan step, so cost is `O(N × steps)`. `_scan_add` no
 imaginary parts on CUDA only: GH200 2.5–17.9× per iteration, no temp cost, every sparse kernel past
 `"indices"` (cross-run); ungated, CPU ran 0.68–0.90× with +1 `out`, hence the gate. `poc/sparse/split.md` §1, §3, §4
 
-### sqd `"pairs"` on an Apple GPU: a whole solve is 3.0–3.4× the CPU at `type2` `2^21` (2026-12-19)
+### sqd `"pairs"` on an Apple GPU: 2.5× the CPU end to end at `type2` `2^21` (2026-12-19)
 
 M5 Max, MLX 0.33: `ground_locg` unchanged, its matvec an exponent-aligned integer Metal kernel converting f64
-on the device: correctly rounded, residual check passed, 3.0–3.4× `"pairs"` at `type2` `2^21` but
-0.78–0.95× on `type1`; the solver's own vectors now cap it. Global-scale fixed point did not converge. `poc/sparse/mlx-pairs.md` §9–§11
+on the device: correctly rounded, residual check passed, solve stage 3.0–3.7× `"pairs"` at `type2` `2^21` (2.5×
+with the host build), 0.64–1.01× on `type1`. Global-scale fixed point did not converge. `poc/sparse/mlx-pairs.md` §9–§12
 
 ## Warm starts, collectives and the eigenpair check (2026-09)
 

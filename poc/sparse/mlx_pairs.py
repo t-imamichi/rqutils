@@ -34,13 +34,14 @@ Arms (``--arms``):
 
 MLX arms run on ``--mlx-device`` (``gpu`` by default, unchunked: one scatter over every entry). Arms are
 interleaved in a shuffled order per round, each sample ``--inner`` back-to-back calls after an untimed one,
-and each reports min/median ns/state and its max error relative to ``jax64``;
+and each reports min/median ns/state and its max error relative to ``jax64``. ``--gap-ms`` sleeps before
+every timed call, untimed, as a solve's CPU work separates its launches (§12);
 ``jax64`` itself is checked against ``hproj`` up to ``--oracle-log2``.
 
 MLX is not a dependency and needs a Metal device. Without one the MLX arms are skipped with a warning.
 
 Run: uv run --with mlx python poc/sparse/mlx_pairs.py [--patterns type1 type2] [--log2-sizes 17 21]
-     [--arms jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64 mlxkfx mlxkal mlxkdev mlxkdev1] [--inner 5]
+     [--arms jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64 mlxkfx mlxkal mlxkdev mlxkdev1] [--inner 5] [--gap-ms 0]
 """
 
 import argparse
@@ -84,6 +85,12 @@ parser.add_argument(
     type=int,
     default=5,
     help="back-to-back calls per timed sample, after one untimed call",
+)
+parser.add_argument(
+    "--gap-ms",
+    type=float,
+    default=0.0,
+    help="untimed sleep before each timed call; 0 times them back to back",
 )
 parser.add_argument("--mlx-device", choices=["gpu", "cpu"], default="gpu")
 parser.add_argument(
@@ -536,6 +543,15 @@ def measure(pattern, log2):
         for arm in order.permutation(list(thunks)):
             run = thunks[arm][0]
             run()
+            if options.gap_ms > 0:
+                elapsed = 0.0
+                for _ in range(options.inner):
+                    time.sleep(options.gap_ms / 1e3)
+                    t0 = time.perf_counter()
+                    run()
+                    elapsed += time.perf_counter() - t0
+                times[arm].append(elapsed / options.inner)
+                continue
             t0 = time.perf_counter()
             for _ in range(options.inner):
                 run()
