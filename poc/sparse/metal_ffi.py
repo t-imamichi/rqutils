@@ -16,7 +16,8 @@ Arms, timed interleaved in a shuffled order per round, on complex128 ``(width, N
 * ``callback`` -- ``jax.pure_callback`` with an identity host function: the round trip alone, no GPU work;
 * ``cpu`` -- ``-x`` in XLA on the CPU: one memory pass, the floor.
 
-Each ``nocopy`` call also reports its buffers' address modulo the page size and its GPU time. A size that is
+Each FFI call also reports its buffers' addresses (and modulo the page size), and the ``nocopy`` and ``copy``
+arms split their time into wrapping the buffers, submit-to-complete, and the GPU's own time. A size that is
 not a whole number of pages must fail on ``nocopy`` with a clear error and still run on ``copy``.
 
 The library is built with the Xcode command-line tools' ``clang++`` into the temp directory, keyed by a hash
@@ -79,7 +80,7 @@ jax.ffi.register_ffi_target(
 
 
 def metal_negate(x, nocopy):
-    out = (jax.ShapeDtypeStruct(x.shape, x.dtype), jax.ShapeDtypeStruct((4,), jnp.float64))
+    out = (jax.ShapeDtypeStruct(x.shape, x.dtype), jax.ShapeDtypeStruct((8,), jnp.float64))
     return jax.ffi.ffi_call("metal_negate", out)(x, nocopy=np.int64(nocopy))
 
 
@@ -132,21 +133,34 @@ def measure(width, log2, extra=0):
     for fn in live.values():
         for _ in range(options.warmup):
             call(fn, x)
-    times, gpu, order = {arm: [] for arm in live}, [], np.random.default_rng(2)
+    times, infos = {arm: [] for arm in live}, {arm: [] for arm in live}
+    order = np.random.default_rng(2)
     for _ in range(options.rounds):
         for arm in order.permutation(list(live)):
             call(live[arm], x)
             t0 = time.perf_counter()
             for _ in range(options.inner):
                 _, info = call(live[arm], x)
+                if info is not None:
+                    infos[arm].append(info)
             times[arm].append((time.perf_counter() - t0) / options.inner)
-            if arm == "nocopy" and info is not None:
-                gpu.append(info[1])
     for arm, t in times.items():
         t = np.asarray(t)
-        extra_note = f"  (GPU {1e3 * np.median(gpu):.3f} ms)" if arm == "nocopy" and gpu else ""
+        note = ""
+        if infos[arm]:
+            r = np.asarray(infos[arm])
+            med = lambda k, r=r: 1e3 * np.median(r[:, k])
+            split = (
+                ""
+                if arm == "probe"
+                else f"wrap {med(4):.3f}, submit-to-complete {med(5):.3f}, GPU {med(1):.3f} ms; "
+            )
+            note = (
+                f"  ({split}{len(np.unique(r[:, 6]))} input / {len(np.unique(r[:, 7]))} output addresses"
+                f" over {len(r)} calls)"
+            )
         print(
-            f"  {arm:8s} min={1e3 * t.min():8.3f}  median={1e3 * np.median(t):8.3f} ms{extra_note}",
+            f"  {arm:8s} min={1e3 * t.min():8.3f}  median={1e3 * np.median(t):8.3f} ms{note}",
             flush=True,
         )
 

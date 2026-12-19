@@ -66,7 +66,8 @@ static MetalState& metal() {
   return state;
 }
 
-// info = [handler seconds, GPU seconds, input address mod page, output address mod page].
+// info = [handler s, GPU s, input address mod page, output mod page, wrap s, submit-to-complete s, input
+// address, output address]; addresses below 2^53 are exact in a double.
 // nocopy: 1 wraps XLA's buffers in place, 0 copies through Metal buffers, 2 (probe) copies on the CPU, no GPU.
 static ffi::Error NegateImpl(ffi::AnyBuffer x, ffi::Result<ffi::AnyBuffer> y,
                              ffi::Result<ffi::Buffer<ffi::F64>> info, int64_t nocopy) {
@@ -75,13 +76,16 @@ static ffi::Error NegateImpl(ffi::AnyBuffer x, ffi::Result<ffi::AnyBuffer> y,
   if (bytes != y->size_bytes() || bytes % 8 != 0 || bytes / 8 > UINT32_MAX) {
     return ffi::Error::InvalidArgument("input and output must be the same whole number of float64s");
   }
-  if (info->element_count() != 4) return ffi::Error::InvalidArgument("info must hold 4 float64s");
+  if (info->element_count() != 8) return ffi::Error::InvalidArgument("info must hold 8 float64s");
   double* report = info->typed_data();
   size_t page = static_cast<size_t>(getpagesize());
   void* in = x.untyped_data();
   void* out = y->untyped_data();
   report[2] = static_cast<double>(reinterpret_cast<uintptr_t>(in) % page);
   report[3] = static_cast<double>(reinterpret_cast<uintptr_t>(out) % page);
+  report[6] = static_cast<double>(reinterpret_cast<uintptr_t>(in));
+  report[7] = static_cast<double>(reinterpret_cast<uintptr_t>(out));
+  report[4] = report[5] = 0.0;
   if (nocopy == 2) {
     std::memcpy(out, in, bytes);
     report[1] = 0.0;
@@ -91,6 +95,7 @@ static ffi::Error NegateImpl(ffi::AnyBuffer x, ffi::Result<ffi::AnyBuffer> y,
   MetalState& m = metal();
   if (!m.error.empty()) return ffi::Error::Internal(m.error);
   @autoreleasepool {
+    auto wrap_start = std::chrono::steady_clock::now();
     id<MTLBuffer> bx = nil;
     id<MTLBuffer> by = nil;
     if (nocopy != 0) {
@@ -108,6 +113,8 @@ static ffi::Error NegateImpl(ffi::AnyBuffer x, ffi::Result<ffi::AnyBuffer> y,
       by = [m.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     }
     if (bx == nil || by == nil) return ffi::Error::Internal("Metal buffer creation returned nil");
+    auto submit_start = std::chrono::steady_clock::now();
+    report[4] = std::chrono::duration<double>(submit_start - wrap_start).count();
     uint32_t n = static_cast<uint32_t>(bytes / 8);
     id<MTLCommandBuffer> cb = [m.queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -119,6 +126,7 @@ static ffi::Error NegateImpl(ffi::AnyBuffer x, ffi::Result<ffi::AnyBuffer> y,
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    report[5] = std::chrono::duration<double>(std::chrono::steady_clock::now() - submit_start).count();
     if (cb.status != MTLCommandBufferStatusCompleted) {
       return ffi::Error::Internal(std::string("command buffer failed: ") +
                                   (cb.error ? cb.error.localizedDescription.UTF8String : "no error object"));

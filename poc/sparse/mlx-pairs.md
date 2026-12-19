@@ -8,7 +8,7 @@
 in `/tmp`, uncommitted. Every GPU number is the user's run from their own terminal: §4 at `d931f01`, §6 at
 `dff0f61` (which did not reproduce §4, after which the timing loop changed), §7 two runs at `d3e3fe2`, §9 at
 `70f39cf`, §11 at `b994af9`, §12 at `92f064d` and `b1e2696`, §13 at `17f661b`, §15's GPU table after `a756c19`, §16 after
-`2cf1be7`. §17 and §18 are this session's CPU measurements.
+`2cf1be7`, §18's GPU table at `fa9046f`. §17 and §18 are this session's CPU measurements.
 
 ## The question
 
@@ -697,8 +697,32 @@ assume anything past the allocation. Median ms:
 | 2, `2^24` | 8.494 | 19.080 | 3.952 |
 
 The FFI dispatch with one copy already costs half the `pure_callback` round trip, before the copy is
-removed. Whether Metal accepts XLA's memory as no-copy buffers, and what `nocopy` then costs, are the GPU
-run's question: `metal_ffi.py` at its defaults.
+removed.
+
+**On the GPU, Metal accepts XLA's memory in place, but a per-call cost that grows with size takes most of
+the gain.** The user's run at `fa9046f`, median ms:
+
+| width, N | `nocopy` | its GPU kernel | `nocopy` less the kernel | `callback` | `copy` | `probe` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1, `2^20` | 0.657 | 0.099 | 0.56 | 0.666 | 3.220 | 0.335 |
+| 2, `2^20` | 1.616 | 0.205 | 1.41 | 1.081 | 6.450 | 0.511 |
+| 1, `2^22` | 2.544 | 0.412 | 2.13 | 2.106 | 11.361 | 1.042 |
+| 2, `2^22` | 3.674 | 0.705 | 2.97 | 4.103 | 22.425 | 2.038 |
+| 1, `2^24` | 6.639 | 1.229 | 5.41 | 8.189 | 41.669 | 3.998 |
+| 2, `2^24` | 11.274 | 2.274 | 9.00 | 16.358 | 83.681 | 8.060 |
+
+- **Every Metal arm is bit-identical**, and the off-page size is refused with the handler's message
+  (`bytes mod page 16`) while `copy` still runs.
+- **The kernel moves about 440 GB/s** (512 MB in 1.229 ms at width 1, `2^24`).
+- **Everything else in `nocopy` grows with size**: 0.56 ms at 16 MiB, 5.41 ms at 256 MiB and 9.00 ms at 512 MiB,
+  so it is not launch overhead. It leaves `nocopy` at 0.6–1.5× `callback`'s round trip.
+- **`copy` is 5–7× slower than `nocopy`**: Metal allocating and filling fresh buffers.
+
+What grows with size is unattributed. The candidate is Metal mapping XLA's pages for the GPU each time it
+wraps them. The handler now splits `nocopy` into wrapping and submit-to-complete, and records each call's
+addresses. Here XLA reused one input address and three output addresses over 25 calls at every size. So
+a cache of wrapped buffers keyed by address would nearly always hit. It would be wrong if XLA freed a
+buffer and the address came back over different pages, which a cache must detect. That is unbuilt.
 
 ## What it means
 
@@ -722,8 +746,8 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 ## Open
 
 1. **The hybrid's host traffic on `type1`**: 14.1 of 39.6 s at `2^24` (§17). A `jax.ffi` call giving the
-   kernel XLA's own buffers would remove it. Those buffers are page-aligned (§18); whether Metal takes them
-   as no-copy buffers awaits the GPU run, and the matvec is not yet rebuilt on it.
+   kernel XLA's own buffers would remove it. Those buffers are page-aligned and Metal wraps them in place (§18),
+   but wrapping costs 5.4 ms per 256 MiB, unless a cache can safely skip it. The matvec is not rebuilt on it.
 2. **`rest`, now the largest stage** (§11). §15 measured the vector operations: float64 emulated on the GPU
    is 2.95–3.79× JAX's CPU at `2^24` and 1.3–1.8× at `2^22`, which bounds a port at about 2.7× `pairs` on
    `type1` `2^24`. Building one is the second solver implementation CLAUDE.md warns against, and pays
