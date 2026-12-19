@@ -10,7 +10,9 @@ Arms (``--arms``), one solve each per repeat, alternating:
 
 * ``pairs`` -- ``sqd``'s sparse branch replayed with a sync between stages, as ``poc/sparse/gpu.py``;
 * ``fixed``   -- the same branch with ``_apply_pairs`` replaced by the callback to the global-scale kernel;
-* ``aligned`` -- the same with the exponent-aligned kernel (``mlx_fixed.AlignedMatvec``).
+* ``aligned`` -- the same with the exponent-aligned kernel (``mlx_fixed.AlignedMatvec``);
+* ``device``  -- ``aligned`` converting f64 on the device (``mlx_fixed.DeviceMatvec``): ``encode`` is then the
+  upload of the raw words and ``decode`` a byte view of the download.
 
 Both build the same operator (``_sparse_operator``) and run the same check (``_sparse_residual``, the
 host recomputation ``sqd`` runs, which reads none of the operator, then ``_checked_eigval``), so an arm
@@ -21,7 +23,7 @@ and upload), ``kernel`` and ``decode`` (download and limbs to complex128), and `
 own work plus the callback's dispatch.
 
 Run: uv run --with mlx python poc/sparse/mlx_solve.py [--patterns type1 type2] [--log2-sizes 17 21]
-     [--repeats 3] [--arms pairs fixed aligned] [--oracle-log2 14]
+     [--repeats 3] [--arms pairs fixed aligned device] [--oracle-log2 14]
 """
 
 import argparse
@@ -54,7 +56,7 @@ parser.add_argument("--num-qubits", type=int, default=60)
 parser.add_argument("--patterns", nargs="+", default=["type1", "type2"])
 parser.add_argument("--delta", type=float, default=0.5)
 parser.add_argument("--log2-sizes", type=int, nargs="+", default=[17, 21])
-ARMS = ["pairs", "fixed", "aligned"]
+ARMS = ["pairs", "fixed", "aligned", "device"]
 parser.add_argument("--arms", nargs="+", default=ARMS, choices=ARMS)
 parser.add_argument(
     "--repeats", type=int, default=3, help="timed solves per arm, after one warm-up"
@@ -133,7 +135,8 @@ def staged(ham, states, arm):
     if arm != "pairs":
         d0, i, j, d = (np.asarray(a).ravel() for a in operator)
         keep = d != 0  # the library's padding: equal endpoints, zero factor
-        kind = mlx_fixed.FixedMatvec if arm == "fixed" else mlx_fixed.AlignedMatvec
+        kind = {"fixed": "FixedMatvec", "aligned": "AlignedMatvec", "device": "DeviceMatvec"}[arm]
+        kind = getattr(mlx_fixed, kind)
         HOST[:] = [kind((d0, i[keep], j[keep], d[keep]))]
         operator = (jnp.asarray(d0),)
     t1 = time.perf_counter()

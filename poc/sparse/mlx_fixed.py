@@ -277,3 +277,191 @@ class AlignedMatvec(FixedMatvec):
             np.ldexp((np.asarray(o).astype(np.float64) * weights).sum(-1), emax) for o in out[:2]
         )
         return (re + 1j * im).T
+
+
+DEVICE_HEADER = (
+    ALIGNED_HEADER
+    + """
+#define ZERO_EXP -30000
+inline int clz64(ulong x) {
+    uint high = (uint)(x >> 32);
+    return high != 0 ? (int)clz(high) : 32 + (int)clz((uint)x);
+}
+// f64 bits (lo, hi words) as floating()'s 27/26-bit limbs and exponent; subnormals read as zero.
+inline void unpack(uint lo, uint hi, thread long& mh, thread long& ml, thread int& ex) {
+    uint biased = (hi >> 20) & 0x7ffu;
+    if (biased == 0) {
+        mh = 0;
+        ml = 0;
+        ex = ZERO_EXP;
+        return;
+    }
+    long q = (long)((((ulong)(hi & 0xfffffu) | 0x100000ul) << 32) | (ulong)lo);
+    if (hi >> 31) q = -q;
+    mh = q >> 26;
+    ml = q & (long)0x3ffffff;
+    ex = (int)biased - 1075;
+}
+inline int exponent_of(uint hi) {
+    uint biased = (hi >> 20) & 0x7ffu;
+    return biased == 0 ? ZERO_EXP : (int)biased - 1075;
+}
+// (a0 * 2^52 + a1 * 2^26 + a2) * 2^emax to the nearest f64, ties to even, as its (lo, hi) words.
+inline uint2 assemble(long a0, long a1, long a2, int emax) {
+    ulong l = (ulong)a2;
+    long h = a2 >> 63;
+    ulong x = (ulong)a1 << 26;
+    ulong s = l + x;
+    h += (a1 >> 38) + (s < l ? 1 : 0);
+    l = s;
+    x = (ulong)a0 << 52;
+    s = l + x;
+    h += (a0 >> 12) + (s < l ? 1 : 0);
+    l = s;
+    uint sign = 0;
+    if (h < 0) {
+        sign = 1;
+        l = ~l + 1;
+        h = ~h + (l == 0 ? 1 : 0);
+    }
+    ulong uh = (ulong)h;
+    if (uh == 0 && l == 0) return uint2(0, 0);
+    int p = uh != 0 ? 127 - clz64(uh) : 63 - clz64(l);
+    int k = p - 52;
+    ulong m;
+    if (k <= 0) {
+        m = l << (-k);
+    } else {
+        m = k >= 64 ? uh >> (k - 64) : (l >> k) | (uh << (64 - k));
+        int r = k - 1;
+        ulong round_bit = r >= 64 ? (uh >> (r - 64)) & 1 : (l >> r) & 1;
+        bool sticky = r >= 64 ? (l != 0 || (r > 64 && (uh << (128 - r)) != 0))
+                              : (r > 0 && (l << (64 - r)) != 0);
+        if (round_bit != 0 && (sticky || (m & 1) != 0)) {
+            m += 1;
+            if ((m >> 53) != 0) {
+                m >>= 1;
+                p += 1;
+            }
+        }
+    }
+    int biased = p + emax + 1023;
+    if (biased <= 0) return uint2(0, sign << 31);  // underflow: signed zero
+    if (biased >= 2047) return uint2(0, (sign << 31) | 0x7ff00000u);
+    uint high = (sign << 31) | ((uint)biased << 20) | (uint)((m >> 32) & 0xfffffu);
+    return uint2((uint)(m & 0xffffffffu), high);
+}
+"""
+)
+
+DEVICE_SOURCE = """
+    uint t = thread_position_in_grid.x;
+    if (t >= N) return;
+    int e0 = start[t];
+    int stop = e0 + degree[t];
+    int emax = -1000000;  // the row's largest product exponent, over every column
+    for (int e = e0; e < stop; ++e) {
+        int efr = fr_e[e], efi = fi_e[e];
+        for (int b = 0; b < B; ++b) {
+            uint w = 4u * (uint)(b * N + src[e]);
+            int evr = exponent_of(vbits[w + 1]), evi = exponent_of(vbits[w + 3]);
+            emax = max(emax, max(max(efr + evr, efi + evi), max(efr + evi, efi + evr)));
+        }
+    }
+    long acc[2][2][3] = {};  // [column][re, im][limb weight 2^52, 2^26, 1], all times 2^emax
+    for (int e = e0; e < stop; ++e) {
+        long frh = fr_hi[e], frl = fr_lo[e], fih = fi_hi[e], fil = fi_lo[e];
+        int efr = fr_e[e], efi = fi_e[e];
+        for (int b = 0; b < B; ++b) {
+            uint w = 4u * (uint)(b * N + src[e]);
+            long vrh, vrl, vih, vil;
+            int evr, evi;
+            unpack(vbits[w], vbits[w + 1], vrh, vrl, evr);
+            unpack(vbits[w + 2], vbits[w + 3], vih, vil, evi);
+            add_product(acc[b][0], frh, frl, vrh, vrl, emax - efr - evr, 1);
+            add_product(acc[b][0], fih, fil, vih, vil, emax - efi - evi, -1);
+            add_product(acc[b][1], frh, frl, vih, vil, emax - efr - evi, 1);
+            add_product(acc[b][1], fih, fil, vrh, vrl, emax - efi - evr, 1);
+        }
+    }
+    for (int b = 0; b < B; ++b) {
+        uint2 re = assemble(acc[b][0][0], acc[b][0][1], acc[b][0][2], emax);
+        uint2 im = assemble(acc[b][1][0], acc[b][1][1], acc[b][1][2], emax);
+        uint w = 4u * (uint)(b * N + t);
+        out[w] = re.x;
+        out[w + 1] = re.y;
+        out[w + 2] = im.x;
+        out[w + 3] = im.y;
+    }
+"""
+_DEVICE = []
+
+
+def device_kernel():
+    """The kernel reading and writing raw f64 bits, made once per process."""
+    if not _DEVICE:
+        _DEVICE.append(
+            mx.fast.metal_kernel(
+                name="pairs_rows_device",
+                input_names=["vbits", "start", "degree", "src"]
+                + ["fr_hi", "fr_lo", "fr_e", "fi_hi", "fi_lo", "fi_e"],
+                output_names=["out"],
+                source=DEVICE_SOURCE,
+                header=DEVICE_HEADER,
+            )
+        )
+    return _DEVICE[0]
+
+
+def host_view(out, n_values):
+    """``out``'s ``uint32`` words as ``complex128``, zero-copy where MLX offers its buffer."""
+    try:
+        words = np.frombuffer(memoryview(out), dtype=np.uint32)
+    except TypeError:
+        words = np.asarray(out)
+    return words.view(np.complex128)[:n_values]
+
+
+class DeviceMatvec(AlignedMatvec):
+    """:class:`AlignedMatvec` with the f64 conversions on the device (``poc/sparse/mlx-pairs.md`` §10).
+
+    The kernel reads ``vec``'s ``(B, N)`` complex128 values as raw ``uint32`` words, extracting each value's
+    sign, exponent and mantissa with integer operations, and writes f64 bits it assembles from each
+    row's integer sum, rounded to nearest, ties to even. The host only views bytes. Subnormals are read and
+    written as zero. ``B`` is a template parameter, so a single column runs at width 1.
+    """
+
+    def upload(self, block):
+        """A contiguous complex128 ``(B, N)`` block as the kernel's ``uint32`` words, on the device."""
+        return mx.array(np.ascontiguousarray(block, np.complex128).view(np.uint32).ravel())
+
+    def launch_bits(self, bits, width):
+        out = device_kernel()(
+            inputs=[bits, *self.op],
+            template=[("N", self.n), ("B", width)],
+            grid=(self.n, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(4 * width * self.n,)],
+            output_dtypes=[mx.uint32],
+        )[0]
+        mx.eval(out)
+        return out
+
+    def __call__(self, vec):
+        vec = np.asarray(vec)
+        flat = vec.reshape(-1, self.n)
+        out = np.empty(flat.shape, np.complex128)
+        for k in range(0, flat.shape[0], 2):
+            block = flat[k : k + 2]
+            t0 = time.perf_counter()
+            bits = self.upload(block)
+            t1 = time.perf_counter()
+            raw = self.launch_bits(bits, block.shape[0])
+            t2 = time.perf_counter()
+            out[k : k + 2] = host_view(raw, block.size).reshape(block.shape)
+            t3 = time.perf_counter()
+            for stage, dt in zip(self.seconds, (t1 - t0, t2 - t1, t3 - t2), strict=True):
+                self.seconds[stage] += dt
+        self.columns += flat.shape[0]
+        out = out.reshape(vec.shape)
+        return out if np.iscomplexobj(vec) else out.real.astype(vec.dtype)

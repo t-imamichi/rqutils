@@ -328,6 +328,36 @@ The matvec benchmark, median ns/state, against `jax64`:
 `mlxkal` costs 1.17–1.49× df64 for 20–30× its accuracy, and 1.49–4.92× f32. Its `mlx_pairs.py` time has the
 limbs uploaded once and decodes untimed, as §5 says. This section's solve times are the honest ones.
 
+## 10. The conversions on the device
+
+`mlx_fixed.DeviceMatvec`, arm `device` in `mlx_solve.py` and `mlxkdev` in `mlx_pairs.py`. It is §8's
+exponent-aligned kernel with both conversions moved into it:
+
+- **In:** `vec`'s `(B, N)` complex128 values reach the kernel as their raw `uint32` words, a numpy view
+  with no arithmetic. `unpack` takes each value's sign, exponent and 53-bit mantissa with integer
+  operations, giving exactly the host encoder's limbs and exponent (`floating`).
+- **Out:** `assemble` turns each row's three accumulators into f64 bits. It forms the 128-bit
+  two's-complement sum, finds the leading bit (`clz` on 32-bit halves), rounds to nearest with ties to
+  even, and packs sign, exponent and mantissa. The host views the downloaded words as complex128.
+- **Layout and width:** the kernel uses the solver's own `(B, N)` layout, so nothing is transposed, and
+  `B` is a template parameter, so a single-column matvec runs at width 1 instead of padding to 2.
+- **Bytes:** the output is 16 B per complex value against §9's 48 B, and the host does no per-element
+  arithmetic in either direction.
+- **Limits:** subnormals are read and written as zero, and an overflow writes ±inf. Neither can occur in
+  this solver's normalized vectors.
+
+**Checks, none on a GPU yet.** Line-by-line Python transcriptions of `unpack` and `assemble`, with
+explicit 64-bit wrapping, agree exactly with the host encoder on 20,006 values (random magnitudes over
+1e±300, ±0, the extremes, the smallest normal). They also agree with exact rational rounding (`Fraction` to
+`float`) on 100,080 accumulator cases: random spans up to 2^61 per limb, both signs, and constructed ties
+and rounding carries. On the stand-in at `2^12` the solve gives `aligned`'s eigenvalues to every printed
+digit and `pairs`' exact iteration counts (43 and 61). Its matvec agrees with `mlxkal`'s error to every
+printed digit (1.96e-16 and 5.61e-16). The transcriptions and the stand-in live outside the repo (in
+`/tmp`), so no committed script reproduces these checks.
+
+What a GPU run will show is §9's breakdown without the conversions: `encode` becomes the upload of the raw
+words, and `decode` the download.
+
 ## What it means
 
 **The matvec gate is passed at f64-class accuracy; the kernel to build on is the exponent-aligned one.**
@@ -356,14 +386,14 @@ What a whole solve would need, and what is unmeasured:
 
 ## Open
 
-1. **Conversions on the device** (§9): the kernel reading each f64's raw bits as integers and writing
-   f64 bits assembled from its accumulators, so the host passes only a byte view in and out. That removes
-   `encode` and `decode` and shrinks the output from 48 B to 16 B per complex value. After it, `rest` is the
-   cap: 1.1× on `type1`, 4.2× on `type2` at `2^21`.
+1. **The device conversions on a GPU** (§10): `mlx_solve.py --arms pairs aligned device`, and
+   `mlx_pairs.py --arms jax64 mlxkal mlxkdev`. After them, `rest` is the cap: about 1.1× on `type1` and
+   4.2× on `type2` at `2^21`.
 2. Sizes past `2^21`, toward spinchain's 20M, where `jax64` leaves cache and the GPU's bandwidth matters
    more.
 3. The row kernel's threadgroup is a fixed 256 and untuned.
-4. **`body()`'s single-column matvec** is padded to two columns, wasting a quarter of the kernel's work (§8).
+4. **`body()`'s single-column matvec** is padded to two columns in `fixed`/`aligned`, wasting a quarter
+   of the kernel's work (§8). `device` runs it at width 1.
 5. The scatter, ELL and degree-ordered arms were not rerun under the new loop.
 
 ## The script
@@ -376,7 +406,7 @@ What a whole solve would need, and what is unmeasured:
 | `--patterns` | `type1 type2` | field patterns, as `poc/eigenpair_check_scale.patterns` |
 | `--delta` | 0.5 | XXZ anisotropy |
 | `--log2-sizes` | `17 21` | subspace sizes, Hamming shells around both Néel states |
-| `--arms` | all fourteen | any of `jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64 mlxkfx mlxkal` |
+| `--arms` | all fifteen | any of `jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64 mlxkfx mlxkal mlxkdev` |
 | `--rounds` | 25 | interleaved timed rounds per arm |
 | `--warmup` | 3 | untimed calls per arm before any timing |
 | `--inner` | 5 | back-to-back calls per timed sample, after one untimed call per arm per round |
@@ -392,7 +422,7 @@ arm is selected.
 | flag | default | meaning |
 | --- | --- | --- |
 | `--num-qubits`, `--patterns`, `--delta`, `--log2-sizes` | 60, `type1 type2`, 0.5, `17 21` | the fixture, as above |
-| `--arms` | `pairs fixed aligned` | the library's `"pairs"`; the solver with the global-scale or the exponent-aligned kernel |
+| `--arms` | `pairs fixed aligned device` | the library's `"pairs"`; the solver with the global-scale, exponent-aligned, or device-converting kernel |
 | `--repeats` | 3 | timed solves per arm, alternating, after one untimed warm-up solve each |
 | `--oracle-log2` | 14 | largest size checked against `hproj` + `eigsh` |
 
