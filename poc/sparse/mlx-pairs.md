@@ -8,7 +8,7 @@
 in `/tmp`, uncommitted. Every GPU number is the user's run from their own terminal: §4 at `d931f01`, §6 at
 `dff0f61` (which did not reproduce §4, after which the timing loop changed), §7 two runs at `d3e3fe2`, §9 at
 `70f39cf`, §11 at `b994af9`, §12 at `92f064d` and `b1e2696`, §13 at `17f661b`, §15's GPU table after `a756c19`, §16 after
-`2cf1be7`.
+`2cf1be7`. §17 is this session's CPU measurement.
 
 ## The question
 
@@ -318,8 +318,8 @@ converged in 98. That confirms §8's stand-in result on the device.
   201 MB output every call. That cause is inferred, not measured.
 - **`rest` caps the win, and it depends on the pattern.** It is the solver's own vector work plus callback
   dispatch: 2.9–3.5 s at `2^21`. With free conversions and the benchmark's kernel time, the best case is
-  20.162 / (1.3 + 3.5) ≈ 4.2× at `type2` `2^21`, and 3.533 / (0.28 + 2.9) ≈ 1.1× at `type1` `2^21`, where the
-  matvec is cheap and the solver's vectors already dominate `pairs`' own solve.
+  20.162 / (1.3 + 3.5) ≈ 4.2× at `type2` `2^21`, and 3.533 / (0.28 + 2.9) ≈ 1.1× at `type1` `2^21`. That bound
+  takes `rest` as fixed. §17 finds a quarter of it is the callback's own copies, so it is not.
 
 The matvec benchmark, median ns/state, against `jax64`:
 
@@ -479,7 +479,7 @@ nothing has tested it. Back-to-back `type1` with no CPU arm interleaved is 1.365
 If launches ran inside the solve at back-to-back speed, `type2` `2^21`'s kernel stage would fall from 2.46 s
 to 1.59 s. That takes the solve stage from 3.69× to 4.27× `pairs`, and end to end from 2.53× to 2.76×. That is
 the ceiling on this lever. Neither Metal nor MLX exposes a GPU performance state, so reaching it means
-keeping the GPU busy between launches, which is what moving `rest` onto it would do (Open 1).
+keeping the GPU busy between launches, which is what moving `rest` onto it would do (Open 2).
 
 **The build is not free either.** `device`'s build costs 1.8 s more than `pairs`' at `type2` `2^21`: the
 host CSR layout and its upload. Counting build, solve and check, that cell is 2.53× (`reuse` 2.56×), against
@@ -641,6 +641,37 @@ of the old layout:
   spinchain's 20M.
 - **`type1` reaches 1.05× end to end at `2^24`**, and stays within 4% of 1× elsewhere.
 
+## 17. Where `type1`'s time goes: the matvec is most of `pairs`' solve, and the host traffic eats the win
+
+Measured in this session on the CPU at `type1` `2^24` (16,777,216 states), median of 7, each against the
+call mix of §16's solve (236 width-1 and 167 width-2 matvecs):
+
+- **`pairs`' matvec**: 47.0 ms at width 1 and 76.5 ms at width 2, so 23.9 s of `pairs`' 43.0 s solve. The other
+  19.1 s is the solver's own work.
+- **A `jax.pure_callback` round trip** with an identity host function: 11.1 ms at width 1 and 23.9 ms at width
+  2, 6.6 s over the call mix. That is a cost the hybrid pays and `pairs` does not.
+
+`device`'s 39.6 s solve in §16 then splits as follows:
+
+| part | seconds |
+| --- | --- |
+| GPU kernel | 6.4 |
+| `encode` + `decode` (upload and download copies) | 4.8 |
+| callback round trips (measured here) | 6.6 |
+| the solver's own work (`pairs`' solve less its matvec) | 19.1 |
+| unattributed | 2.7 |
+
+**The kernel is 3.7× the CPU matvec, and 14.1 s of host traffic around it eats the gain.** A matvec cut
+from 23.9 to 6.4 s would make the solve 25.5 s, 1.69× `pairs`, if the traffic were gone. That is the
+ceiling with the solver left on the CPU. A "free matvec" ceiling of 1.44–1.59×, which takes `rest` as all
+solver work, is wrong for the same reason. The solver's 19.1 s are the floor for any hybrid.
+
+Removing the traffic means handing the Metal kernel XLA's own buffers, since unified memory makes them
+the same physical memory. A `jax.ffi` custom call would get the input and output pointers; `pure_callback`
+cannot, and returning the kernel's buffer uncopied (§12's `reuse`) only moved the copy into XLA. Whether
+XLA's CPU buffers meet Metal's no-copy requirement (page alignment for `newBufferWithBytesNoCopy`) is
+unchecked, and it decides whether this works at all.
+
 ## What it means
 
 **With its matvec on this Apple GPU, an `sqd` solve's solve stage is 4.0–5.5× the library's CPU `"pairs"` on
@@ -654,14 +685,17 @@ with it does not converge (§8, §9). And the matvec speedups of §4–§7 do no
 themselves: host conversions first cost 73–90% of the solve (§9), and after they moved to the device the
 solver's own vector work became the cap.
 
-**Where it pays is set by the Hamiltonian.** On `type2`, with 4.7 entries per state, the matvec dominates
-`pairs`' solve and the GPU wins. On `type1`, with 0.4, the solver's vectors already dominate, and the
-hybrid's solve stage is 0.64–1.01× `pairs`' (§11, §12). f32 would be faster still, but it gives a 1e-7 matvec, which the repo has
+**Where it pays is set by the Hamiltonian, through the host traffic.** The matvec is most of `pairs`' solve on
+both patterns: 56% on `type1` at `2^24`, where the GPU kernel does it 3.7× faster (§17). On `type2`, with 4.7
+entries per state, that saving dwarfs the per-call copies and the GPU wins. On `type1`, with 0.4, the copies
+and callback round trips eat it, and the hybrid's solve stage is 0.97–1.09× `pairs`' (§16). f32 would be faster still, but it gives a 1e-7 matvec, which the repo has
 closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 
 ## Open
 
-1. **`rest`, now the largest stage** (§11). §15 measured the vector operations: float64 emulated on the GPU
+1. **The hybrid's host traffic on `type1`**: 14.1 of 39.6 s at `2^24` (§17). A `jax.ffi` call giving the
+   kernel XLA's own buffers would remove it, if their alignment allows a no-copy Metal buffer; unchecked.
+2. **`rest`, now the largest stage** (§11). §15 measured the vector operations: float64 emulated on the GPU
    is 2.95–3.79× JAX's CPU at `2^24` and 1.3–1.8× at `2^22`, which bounds a port at about 2.7× `pairs` on
    `type1` `2^24`. Building one is the second solver implementation CLAUDE.md warns against, and pays
    only from about `2^24`. Moving the solver's vectors to the GPU needs f64-class vector
@@ -669,16 +703,16 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
    recommend, or an integer form. That is the second solver implementation CLAUDE.md warns against, so it
    needs a measurement of how much of `rest` is vector work and how much is callback dispatch first. It
    would also keep the GPU from clocking down between launches (§12).
-2. **Sizes past `2^23`**, toward spinchain's 20M, and why the kernel grows faster than `N` from `2^22` to `2^23`
+3. **Sizes past `2^23`**, toward spinchain's 20M, and why the kernel grows faster than `N` from `2^22` to `2^23`
    (§13).
-3. **Launches run 1.5–3.0× slower inside a solve than back to back**, because the GPU clocks down during the
+4. **Launches run 1.5–3.0× slower inside a solve than back to back**, because the GPU clocks down during the
    CPU's ~10 ms between them (§12). Worth at most 4.27× solve-stage at `type2` `2^21`, against 3.69×. The row
    kernel's threadgroup is also a fixed 256 and untuned.
-4. **The host build of the row layout** is 2.2–2.6× faster on `type2` (§14), awaiting a GPU run. What is
+5. **The host build of the row layout** is 2.2–2.6× faster on `type2` (§14), awaiting a GPU run. What is
    left is mostly the sort of `j`, which MLX's GPU `argsort` could take; that is untested.
-5. **`body()`'s single-column matvec** is padded to two columns in `fixed`/`aligned`, wasting a quarter
+6. **`body()`'s single-column matvec** is padded to two columns in `fixed`/`aligned`, wasting a quarter
    of the kernel's work (§8). `device` runs it at width 1.
-6. The scatter, ELL and degree-ordered arms were not rerun under the new loop.
+7. The scatter, ELL and degree-ordered arms were not rerun under the new loop.
 
 ## The script
 
