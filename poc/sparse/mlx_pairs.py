@@ -1,4 +1,4 @@
-"""The ``"pairs"`` matvec in MLX on an Apple GPU, timed against JAX's on the CPU.
+"""The ``"pairs"`` and ``"ell"`` matvecs in MLX on an Apple GPU, timed against JAX's on the CPU.
 
 Matvec only, no solver: the gate before porting anything (``poc/sparse/mlx-pairs.md``). Every arm applies
 the entries the library's own build stores (``rqutils.sqd._sparse._sparse_operator``, padding dropped) to
@@ -11,7 +11,14 @@ Arms (``--arms``):
 * ``jax32``  -- the same at ``complex64``, so a precision win is not credited to MLX;
 * ``mlx``    -- ``out.at[:, i].add(...)`` twice on ``complex64``, through ``mx.compile``;
 * ``mlxs``   -- ``mlx`` on split ``float32`` real/imaginary parts, in case complex scatter is slow;
-* ``mlxr``   -- ``mlxs`` with real-factor entries apart, a real multiply each (``P2R`` in ``pairs.md``).
+* ``mlxr``   -- ``mlxs`` with real-factor entries apart, a real multiply each (``P2R`` in ``pairs.md``);
+* ``jell64`` -- ``poc/sparse/legacy.py``'s ``"ell"`` (both directions, rows bucketed by degree, no scatter
+  conflicts), built from the same zero-filtered pairs, ``complex128``/``float64``;
+* ``jell32`` -- ``jell64`` at ``complex64``/``float32``;
+* ``mlxell`` -- the same buckets in MLX ops, split ``float32``, a real multiply for the real-group set;
+* ``mlxk``   -- a Metal kernel, one thread per row pulling its row's entries (CSR order, no atomics,
+  one write per row), split ``float32``;
+* ``mlxkd``  -- ``mlxk`` with rows ordered by degree, so a SIMD group's threads share a trip count.
 
 MLX arms run on ``--mlx-device`` (``gpu`` by default, unchunked: one scatter over every entry). Arms are
 interleaved per round, and each reports min/median ns/state and its max error relative to ``jax64``;
@@ -20,7 +27,7 @@ interleaved per round, and each reports min/median ns/state and its max error re
 MLX is not a dependency and needs a Metal device. Without one the MLX arms are skipped with a warning.
 
 Run: uv run --with mlx python poc/sparse/mlx_pairs.py [--patterns type1 type2] [--log2-sizes 17 21]
-     [--arms jax64 jax32 mlx mlxs mlxr] [--rounds 25] [--mlx-device gpu]
+     [--arms jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd] [--rounds 25]
 """
 
 import argparse
@@ -40,11 +47,13 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # poc/
 from eigenpair_check_scale import hamming_shells, patterns, xxz
+from legacy import apply_ell
+from legacy import operator as legacy_operator
 
 from rqutils.paulis.symplectic import PauliSumXZ
 from rqutils.sqd import Matvec, hproj, uniquify_states
 from rqutils.sqd._core import _sqd_inputs
-from rqutils.sqd._sparse import _apply_pairs, _sparse_operator
+from rqutils.sqd._sparse import _apply_pairs, _chunk, _group_pairs, _nonzero_pairs, _sparse_operator
 from rqutils.sqd._states import _is_filler
 
 parser = argparse.ArgumentParser()
@@ -52,12 +61,8 @@ parser.add_argument("--num-qubits", type=int, default=60)
 parser.add_argument("--patterns", nargs="+", default=["type1", "type2"])
 parser.add_argument("--delta", type=float, default=0.5)
 parser.add_argument("--log2-sizes", type=int, nargs="+", default=[17, 21])
-parser.add_argument(
-    "--arms",
-    nargs="+",
-    default=["jax64", "jax32", "mlx", "mlxs", "mlxr"],
-    choices=["jax64", "jax32", "mlx", "mlxs", "mlxr"],
-)
+ARMS = ["jax64", "jax32", "mlx", "mlxs", "mlxr", "jell64", "jell32", "mlxell", "mlxk", "mlxkd"]
+parser.add_argument("--arms", nargs="+", default=ARMS, choices=ARMS)
 parser.add_argument("--rounds", type=int, default=25, help="interleaved timed rounds per arm")
 parser.add_argument("--warmup", type=int, default=3)
 parser.add_argument("--mlx-device", choices=["gpu", "cpu"], default="gpu")
@@ -78,7 +83,7 @@ arms = [a for a in options.arms if HAS_MLX or not a.startswith("mlx")]
 
 
 def fixture(pattern, log2):
-    """``(ham, states_u, count, (d0, i, j, d))``: the library's ``"pairs"`` operator, padding dropped."""
+    """``(ham, states, states_u, (d0, i, j, d), ell)``: ``"pairs"`` with padding dropped, and ``"ell"``."""
     n = options.num_qubits
     ham = PauliSumXZ.from_paulisum(xxz(n, options.delta, *patterns(n)[pattern]))
     states = hamming_shells(n, 1 << log2, np.random.default_rng(0))
@@ -86,7 +91,15 @@ def fixture(pattern, log2):
     states_u = uniquify_states(states_p, size)
     d0, i, j, d = (np.asarray(a).ravel() for a in _sparse_operator(ham, states_u))
     keep = d != 0
-    return ham, states, states_u, (d0, i[keep], j[keep], d[keep])
+    ell = None
+    if any("ell" in a for a in arms):  # the library's zero filter first, as _sparse_operator
+        z, c, first = jnp.asarray(ham.z), jnp.asarray(ham.c), int(ham.identity_first)
+        kmax = max(
+            int(np.count_nonzero(np.asarray(ham.c)[g])) for g in range(first, ham.x.shape[0])
+        )
+        pairs = _nonzero_pairs(_group_pairs(ham, states_u), z, c, states_u, kmax, _chunk())
+        ell = legacy_operator(ham, states_u, "ell", pairs)
+    return ham, states, states_u, (d0, i[keep], j[keep], d[keep]), ell
 
 
 @functools.partial(jax.jit, static_argnames=["chunk"])
@@ -130,14 +143,152 @@ def mlx_real(vr, vi, d0r, d0i, i, j, dr, ic, jc, dcr, dci):
     return out_r, out_i
 
 
+@jax.jit
+def jax_ell(vec, d0, *buckets):
+    return apply_ell(vec, d0, *buckets)
+
+
+def jax_ell_arm(ell, vec, wide):
+    """A thunk for ``"ell"`` at complex128 (``wide``) or complex64, factors keeping real or complex."""
+    narrow = {np.dtype(np.float64): np.float32, np.dtype(np.complex128): np.complex64}
+    cast = lambda a: a if wide or a.dtype not in narrow else a.astype(narrow[a.dtype])
+    args = [jnp.asarray(cast(np.asarray(a))) for a in (vec, *ell)]
+    return lambda: jax.block_until_ready(jax_ell(*args))
+
+
+def mlx_ell(kinds):
+    """``"ell"``'s buckets in MLX ops; ``kinds`` says which buckets carry an imaginary factor."""
+
+    def apply(vr, vi, d0r, d0i, *flat):
+        out_r, out_i = d0r * vr - d0i * vi, d0r * vi + d0i * vr
+        k = 0
+        for complex_ in kinds:
+            rows, src, fr = flat[k : k + 3]
+            sr, si = vr[src], vi[src]  # (rows, w, 2)
+            fr = fr[..., None]
+            if complex_:
+                fi = flat[k + 3][..., None]
+                ar, ai = (fr * sr - fi * si).sum(axis=1), (fr * si + fi * sr).sum(axis=1)
+            else:
+                ar, ai = (fr * sr).sum(axis=1), (fr * si).sum(axis=1)
+            out_r, out_i = out_r.at[rows].add(ar), out_i.at[rows].add(ai)
+            k += 4 if complex_ else 3
+        return out_r, out_i
+
+    return apply
+
+
+ROW_SOURCE = """
+    uint t = thread_position_in_grid.x;
+    if (t >= N) return;
+    int r = order[t];
+    float dr = d0r[r], di = d0i[r];
+    float xr0 = vr[2 * r], xr1 = vr[2 * r + 1], xi0 = vi[2 * r], xi1 = vi[2 * r + 1];
+    float ar0 = dr * xr0 - di * xi0, ai0 = dr * xi0 + di * xr0;
+    float ar1 = dr * xr1 - di * xi1, ai1 = dr * xi1 + di * xr1;
+    int e = start[t];
+    int stop = e + degree[t];
+    for (; e < stop; ++e) {
+        int s = src[e];
+        float pr = fr[e], pi = fi[e];
+        float yr0 = vr[2 * s], yr1 = vr[2 * s + 1], yi0 = vi[2 * s], yi1 = vi[2 * s + 1];
+        ar0 += pr * yr0 - pi * yi0;
+        ai0 += pr * yi0 + pi * yr0;
+        ar1 += pr * yr1 - pi * yi1;
+        ai1 += pr * yi1 + pi * yr1;
+    }
+    out_r[2 * r] = ar0;
+    out_r[2 * r + 1] = ar1;
+    out_i[2 * r] = ai0;
+    out_i[2 * r + 1] = ai1;
+"""
+
+
+def row_layout(op, by_degree):
+    """``(order, start, degree, src, f)``: both directions of ``op``'s pairs as CSR, rows in ``order``."""
+    d0, i, j, d = op
+    target, src, f = np.concatenate([i, j]), np.concatenate([j, i]), np.concatenate([d, np.conj(d)])
+    perm = np.argsort(target, kind="stable")
+    src, f = src[perm], f[perm]
+    degree = np.bincount(target, minlength=len(d0)).astype(np.int32)
+    rowptr = (np.cumsum(degree) - degree).astype(np.int32)
+    order = (np.argsort(degree, kind="stable") if by_degree else np.arange(len(d0))).astype(
+        np.int32
+    )
+    return order, rowptr[order], degree[order], src.astype(np.int32), f
+
+
 KERNELS = {}
 
 
-def mlx_arm(op, vec, arm):
+def split_wrap(out):
+    return (np.asarray(out[0]) + 1j * np.asarray(out[1])).T
+
+
+def thunk(fn, args):
+    def run():
+        out = fn(*args)
+        mx.eval(out)
+        return out
+
+    return run
+
+
+def mlx_ell_arm(ell, vec, f32):
+    d0, *buckets = ell
+    d0, vec = np.asarray(d0)[:, None], vec.T
+    args, kinds = [f32(vec.real), f32(vec.imag), f32(d0.real), f32(d0.imag)], []
+    for k in range(0, len(buckets), 3):
+        rows, src, fac = (np.asarray(a) for a in buckets[k : k + 3])
+        w = src.shape[-1]
+        live = np.any(
+            fac != 0, axis=-1
+        )  # size-class padding rows, all-zero: MLX need not pay for them
+        rows, src, fac = rows[live], src[live], fac[live]
+        args += [mx.array(rows.ravel()), mx.array(src.reshape(-1, w)), f32(fac.real.reshape(-1, w))]
+        kinds.append(np.iscomplexobj(fac))
+        if kinds[-1]:
+            args.append(f32(fac.imag.reshape(-1, w)))
+    return thunk(mx.compile(mlx_ell(tuple(kinds))), args), split_wrap
+
+
+def mlx_row_arm(op, vec, by_degree, f32):
+    order, start, degree, src, f = row_layout(op, by_degree)
+    d0, n = op[0], len(op[0])
+    kernel = KERNELS.setdefault(
+        "row",
+        mx.fast.metal_kernel(
+            name="pairs_rows",
+            input_names=["vr", "vi", "d0r", "d0i", "order", "start", "degree", "src", "fr", "fi"],
+            output_names=["out_r", "out_i"],
+            source=ROW_SOURCE,
+        ),
+    )
+    arrays = [f32(vec.T.real), f32(vec.T.imag), f32(d0.real), f32(d0.imag)]
+    arrays += [mx.array(a) for a in (order, start, degree, src)] + [f32(f.real), f32(f.imag)]
+
+    def fn(*inputs):
+        return kernel(
+            inputs=list(inputs),
+            template=[("N", n)],
+            grid=(n, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n, 2), (n, 2)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+
+    return thunk(fn, arrays), split_wrap
+
+
+def mlx_arm(op, ell, vec, arm):
     """``(run, wrap)`` for an MLX arm: the thunk, and its output as a complex ``(2, N)`` array."""
+    f32 = lambda a: mx.array(np.ascontiguousarray(a, np.float32))
+    if arm in ("mlxk", "mlxkd"):
+        return mlx_row_arm(op, vec, arm == "mlxkd", f32)
+    if arm == "mlxell":
+        return mlx_ell_arm(ell, vec, f32)
     d0, i, j, d = op
     vec, d0, d = vec.T, d0[:, None], d[:, None]  # (N, 2) and broadcasting columns
-    f32 = lambda a: mx.array(np.ascontiguousarray(a, np.float32))
     i, j = mx.array(i), mx.array(j)
     if arm == "mlx":
         args = [mx.array(np.ascontiguousarray(a, np.complex64)) for a in (vec, d0)] + [i, j]
@@ -159,14 +310,8 @@ def mlx_arm(op, vec, arm):
                 f32(d[~real].imag),
             ]
         fn = KERNELS.setdefault(arm, mx.compile(mlx_split if arm == "mlxs" else mlx_real))
-        wrap = lambda out: (np.asarray(out[0]) + 1j * np.asarray(out[1])).T
-
-    def run():
-        out = fn(*args)
-        mx.eval(out)
-        return out
-
-    return run, wrap
+        wrap = split_wrap
+    return thunk(fn, args), wrap
 
 
 def relerr(y, ref):
@@ -174,7 +319,7 @@ def relerr(y, ref):
 
 
 def measure(pattern, log2):
-    ham, states, states_u, op = fixture(pattern, log2)
+    ham, states, states_u, op, ell = fixture(pattern, log2)
     d0, i, _, d = op
     size = len(d0)
     real = np.count_nonzero(d.imag == 0)
@@ -188,13 +333,25 @@ def measure(pattern, log2):
     vec = (rng.standard_normal((2, size)) + 1j * rng.standard_normal((2, size))) * live
     vec /= np.linalg.norm(vec, axis=-1, keepdims=True)
 
+    if ell is not None:
+        slots = sum(np.asarray(b).size for b in ell[2::3])
+        print(
+            f"  ell: {len(ell) // 3} buckets, {slots} slots ({slots / (2 * len(i)):.2f}x both directions)"
+        )
     thunks = {}
     for arm in arms:
-        if arm.startswith("jax"):
-            run = jax_arm(op, vec, np.complex128 if arm == "jax64" else np.complex64)
-            thunks[arm] = (run, np.asarray)
-        else:
-            thunks[arm] = mlx_arm(op, vec, arm)
+        try:
+            if arm in ("jax64", "jax32"):
+                run = jax_arm(op, vec, np.complex128 if arm == "jax64" else np.complex64)
+                thunks[arm] = (run, np.asarray)
+            elif arm in ("jell64", "jell32"):
+                thunks[arm] = (jax_ell_arm(ell, vec, arm == "jell64"), np.asarray)
+            else:
+                thunks[arm] = mlx_arm(op, ell, vec, arm)
+            thunks[arm][0]()  # a build or compile failure drops the arm, not the run
+        except (RuntimeError, ValueError, TypeError) as exc:  # MSL compiles only on a device
+            thunks.pop(arm, None)
+            print(f"  {arm:6s} FAILED: {type(exc).__name__}: {exc}", flush=True)
 
     ref = np.asarray(jax_arm(op, vec, np.complex128)())
     if log2 <= options.oracle_log2:  # the library kernel against an independent sparse matrix
