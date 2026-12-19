@@ -2431,6 +2431,12 @@ over the complex carry per scan step, so cost is `O(N × steps)`. `_scan_add` no
 imaginary parts on CUDA only: GH200 2.5–17.9× per iteration, no temp cost, every sparse kernel past
 `"indices"` (cross-run); ungated, CPU ran 0.68–0.90× with +1 `out`, hence the gate. `poc/sparse/split.md` §1, §3, §4
 
+### sqd `"pairs"` in MLX: the CPU baseline is set, the GPU arms are unrun (2026-12-19)
+
+M5 Max CPU, matvec only: JAX f64 `"pairs"` 2.8–23.6 ns/state, f32 a further 1.06–1.34×. The MLX f32 arms
+are written and their arithmetic checked against a numpy stand-in, but no session has yet reached the
+Metal device. `poc/sparse/mlx-pairs.md` §1, §2
+
 ## Warm starts, collectives and the eigenpair check (2026-09)
 
 ### Warm-starting the growing subspace: four hypotheses eliminated, and the fixture gate is the result (2026-09-17)
