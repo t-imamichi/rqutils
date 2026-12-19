@@ -1,9 +1,10 @@
-// An XLA FFI handler running a Metal kernel on XLA's own CPU buffers, for poc/sparse/metal_ffi.py.
+// XLA FFI handlers running Metal kernels on XLA's own CPU buffers: MetalNegate for poc/sparse/metal_ffi.py,
+// MetalPairs (the fixed-point "pairs" matvec) for poc/sparse/metal_pairs.py.
 //
 // Apple silicon's unified memory makes an XLA CPU buffer and a Metal shared buffer the same physical memory,
-// so newBufferWithBytesNoCopy can wrap XLA's input and output in place, with no copy either way. The kernel
-// is a stand-in: it negates each float64 by flipping its sign bit, which is exact and checkable bit for bit.
-// poc/sparse/mlx-pairs.md, section 18.
+// so newBufferWithBytesNoCopy can wrap XLA's input and output in place, with no copy either way. MetalNegate's
+// kernel is a stand-in: it negates each float64 by flipping its sign bit, which is exact and checkable bit for
+// bit. poc/sparse/mlx-pairs.md, sections 18 and 19.
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -16,6 +17,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <algorithm>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -110,7 +112,7 @@ struct Wrapped {
 static std::mutex cache_mutex;
 static std::unordered_map<uintptr_t, Wrapped> cache;
 static uint64_t clock_tick = 0;
-constexpr size_t kCacheEntries = 8;
+constexpr size_t kCacheEntries = 16;
 
 // outcome: 1 hit; 0 not cached; -1 another VM object; -2 another offset; -3 another size; -4 object unknown.
 static id<MTLBuffer> wrap_cached(id<MTLDevice> device, void* p, size_t bytes, int& outcome) {
@@ -295,3 +297,167 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(MetalNegate, NegateImpl,
                                   .Ret<ffi::AnyBuffer>()
                                   .Ret<ffi::Buffer<ffi::F64>>()
                                   .Attr<int64_t>("nocopy"));
+
+// ---- MetalPairs: the row kernel of poc/sparse/mlx_fixed.py's DeviceMatvec on XLA's buffers ----
+
+// Stats, cumulative since the last MetalPairsLoad; MetalPairsStats copies them out.
+enum {
+  kCalls, kColumns, kHandler, kWrap, kSubmit, kGpu, kCalls1, kGpu1, kCalls2, kGpu2, kCallsWider, kHitsIn,
+  kHitsOut, kMissesIn, kMissesOut, kRounded, kCopied, kStats
+};
+struct PairsState {
+  id<MTLComputePipelineState> pipelines[2][2] = {{nil, nil}, {nil, nil}};  // [complex][width - 1]
+  id<MTLBuffer> op[9] = {nil, nil, nil, nil, nil, nil, nil, nil, nil};
+  int32_t n = 0;
+  std::string error;
+  double stats[kStats] = {};
+};
+static std::mutex pairs_mutex;
+static PairsState pairs;
+
+extern "C" const char* MetalPairsError() { return pairs.error.c_str(); }
+
+// Compiles source with B = 1, 2 and COMPLEX = 0, 1. 0 on success; -1 without a device, -2 if compiling fails.
+extern "C" int64_t MetalPairsInit(const char* source) {
+  MetalState& m = metal();
+  std::lock_guard<std::mutex> lock(pairs_mutex);
+  if (m.device == nil) {
+    pairs.error = m.error;
+    return -1;
+  }
+  @autoreleasepool {
+    for (int complex = 0; complex < 2; ++complex) {
+      for (int width = 1; width <= 2; ++width) {
+        MTLCompileOptions* options = [MTLCompileOptions new];
+        options.preprocessorMacros = @{@"B" : @(width), @"COMPLEX" : @(complex)};
+        NSError* err = nil;
+        id<MTLLibrary> library = [m.device newLibraryWithSource:@(source) options:options error:&err];
+        if (library == nil) {
+          pairs.error = std::string("newLibraryWithSource: ") + err.localizedDescription.UTF8String;
+          return -2;
+        }
+        id<MTLFunction> fn = [library newFunctionWithName:@"pairs_rows"];
+        id<MTLComputePipelineState> pipeline = [m.device newComputePipelineStateWithFunction:fn error:&err];
+        if (pipeline == nil) {
+          pairs.error = std::string("newComputePipelineState: ") + err.localizedDescription.UTF8String;
+          return -2;
+        }
+        pairs.pipelines[complex][width - 1] = pipeline;
+      }
+    }
+  }
+  return 0;
+}
+
+// Copies the operator into Metal buffers: arrays = start, degree (n each), src and the six factor limb arrays
+// (entries each), all int32. Clears the wrapped-buffer cache, releasing the last solve's pages, and the stats.
+extern "C" int64_t MetalPairsLoad(int64_t n, int64_t entries, const int32_t* const* arrays) {
+  MetalState& m = metal();
+  std::lock_guard<std::mutex> lock(pairs_mutex);
+  if (m.device == nil || pairs.pipelines[0][0] == nil) return -1;
+  if (n <= 0 || n > INT32_MAX || entries <= 0) return -2;
+  for (int k = 0; k < 9; ++k) {
+    size_t bytes = 4 * static_cast<size_t>(k < 2 ? n : entries);
+    pairs.op[k] = [m.device newBufferWithBytes:arrays[k] length:bytes options:MTLResourceStorageModeShared];
+    if (pairs.op[k] == nil) return -3;
+  }
+  pairs.n = static_cast<int32_t>(n);
+  std::fill(pairs.stats, pairs.stats + kStats, 0.0);
+  std::lock_guard<std::mutex> cache_lock(cache_mutex);
+  cache.clear();
+  return 0;
+}
+
+extern "C" void MetalPairsStats(double* out) {
+  std::lock_guard<std::mutex> lock(pairs_mutex);
+  std::copy(pairs.stats, pairs.stats + kStats, out);
+}
+
+// p's bytes wrapped in place through the cache, widened to whole pages (all mapped, since p's bytes lie in
+// them; the kernel touches only p's), with p's offset in the buffer. nil if Metal refuses the memory.
+static id<MTLBuffer> wrap_pages(id<MTLDevice> device, void* p, size_t bytes, size_t& offset, int& outcome) {
+  uintptr_t page = static_cast<uintptr_t>(getpagesize());
+  uintptr_t begin = reinterpret_cast<uintptr_t>(p) & ~(page - 1);
+  uintptr_t end = (reinterpret_cast<uintptr_t>(p) + bytes + page - 1) & ~(page - 1);
+  offset = reinterpret_cast<uintptr_t>(p) - begin;
+  if (offset != 0 || end - begin != bytes) pairs.stats[kRounded] += 1;
+  return wrap_cached(device, reinterpret_cast<void*>(begin), end - begin, outcome);
+}
+
+// y = H x for x of shape (..., n), float64 or complex128, in blocks of two columns, one command buffer per call.
+// A float64 x runs the real variant: only the factors' real parts, so the real part of the complex product.
+static ffi::Error PairsImpl(ffi::AnyBuffer x, ffi::Result<ffi::AnyBuffer> y) {
+  auto start = std::chrono::steady_clock::now();
+  MetalState& m = metal();
+  std::lock_guard<std::mutex> lock(pairs_mutex);
+  if (pairs.n == 0) return ffi::Error::Internal("MetalPairs: no operator loaded (MetalPairsLoad)");
+  bool complex = x.element_type() == ffi::DataType::C128;
+  if (!complex && x.element_type() != ffi::DataType::F64) {
+    return ffi::Error::InvalidArgument("MetalPairs: vec must be float64 or complex128");
+  }
+  if (y->element_type() != x.element_type() || y->size_bytes() != x.size_bytes()) {
+    return ffi::Error::InvalidArgument("MetalPairs: the output must match vec");
+  }
+  size_t n = static_cast<size_t>(pairs.n);
+  if (x.element_count() == 0 || x.element_count() % n != 0) {
+    return ffi::Error::InvalidArgument("MetalPairs: vec's last axis must be the operator's " + std::to_string(n));
+  }
+  size_t columns = x.element_count() / n;
+  size_t column_bytes = n * (complex ? 16 : 8);
+  size_t bytes = x.size_bytes();
+  @autoreleasepool {
+    auto wrap_start = std::chrono::steady_clock::now();
+    size_t ox = 0, oy = 0;
+    int hx = 0, hy = 0;
+    id<MTLBuffer> bx = wrap_pages(m.device, x.untyped_data(), bytes, ox, hx);
+    id<MTLBuffer> by = wrap_pages(m.device, y->untyped_data(), bytes, oy, hy);
+    bool copied = bx == nil || by == nil;
+    if (copied) {  // Metal refused the memory: through Metal-owned buffers and back, as the MLX path
+      bx = [m.device newBufferWithBytes:x.untyped_data() length:bytes options:MTLResourceStorageModeShared];
+      by = [m.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+      ox = oy = 0;
+      if (bx == nil || by == nil) return ffi::Error::Internal("MetalPairs: Metal buffer creation returned nil");
+    }
+    auto submit_start = std::chrono::steady_clock::now();
+    id<MTLCommandBuffer> cb = [m.queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    int32_t n32 = pairs.n;
+    for (size_t k = 0; k < columns; k += 2) {
+      size_t width = std::min<size_t>(2, columns - k);
+      [enc setComputePipelineState:pairs.pipelines[complex][width - 1]];
+      [enc setBuffer:bx offset:ox + k * column_bytes atIndex:0];
+      for (int a = 0; a < 9; ++a) [enc setBuffer:pairs.op[a] offset:0 atIndex:1 + a];
+      [enc setBuffer:by offset:oy + k * column_bytes atIndex:10];
+      [enc setBytes:&n32 length:sizeof(n32) atIndex:11];
+      [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    auto done = std::chrono::steady_clock::now();
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+      return ffi::Error::Internal(std::string("MetalPairs: command buffer failed: ") +
+                                  (cb.error ? cb.error.localizedDescription.UTF8String : "no error object"));
+    }
+    if (copied) std::memcpy(y->untyped_data(), by.contents, bytes);
+    double gpu = cb.GPUEndTime - cb.GPUStartTime;
+    double* s = pairs.stats;
+    s[kCalls] += 1;
+    s[kColumns] += static_cast<double>(columns);
+    s[kWrap] += std::chrono::duration<double>(submit_start - wrap_start).count();
+    s[kSubmit] += std::chrono::duration<double>(done - submit_start).count();
+    s[kGpu] += gpu;
+    int slot = columns == 1 ? kCalls1 : columns == 2 ? kCalls2 : kCallsWider;
+    s[slot] += 1;
+    if (slot != kCallsWider) s[slot + 1] += gpu;
+    s[kHitsIn] += hx == 1;
+    s[kHitsOut] += hy == 1;
+    s[kMissesIn] += hx != 1;
+    s[kMissesOut] += hy != 1;
+    s[kCopied] += copied;
+  }
+  pairs.stats[kHandler] += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  return ffi::Error::Success();
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(MetalPairs, PairsImpl, ffi::Ffi::Bind().Arg<ffi::AnyBuffer>().Ret<ffi::AnyBuffer>());

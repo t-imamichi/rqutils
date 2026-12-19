@@ -28,8 +28,7 @@ Each FFI call also reports its buffers' addresses (and modulo the page size), an
 arms split their time into wrapping the buffers, submit-to-complete, and the GPU's own time. A size that is
 not a whole number of pages must fail on ``nocopy`` with a clear error and still run on ``copy``.
 
-The library is built with the Xcode command-line tools' ``clang++`` into the temp directory, keyed by a hash
-of the source and jaxlib's FFI headers' location. Without a Metal device every FFI arm reports the handler's
+The library is built by ``metal_build.py``. Without a Metal device every FFI arm reports the handler's
 error, and the other arms still run.
 
 Run: uv run python poc/sparse/metal_ffi.py [--log2-sizes 20 22 24] [--widths 1 2] [--rounds 25] [--inner 5]
@@ -37,10 +36,7 @@ Run: uv run python poc/sparse/metal_ffi.py [--log2-sizes 20 22 24] [--widths 1 2
 
 import argparse
 import ctypes
-import hashlib
 import os
-import subprocess
-import tempfile
 import time
 
 import jax
@@ -49,6 +45,7 @@ jax.config.update("jax_enable_x64", True)
 
 import jax.numpy as jnp
 import numpy as np
+from metal_build import LIB
 
 parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
 parser.add_argument("--log2-sizes", type=int, nargs="+", default=[20, 22, 24])
@@ -63,26 +60,6 @@ parser.add_argument(
 )
 options = parser.parse_args()
 
-SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "metal_ffi", "metal_ffi.mm")
-
-
-def build():
-    """The handler library's path, compiled once per source revision."""
-    include = jax.ffi.include_dir()
-    with open(SOURCE, "rb") as f:
-        key = hashlib.sha256(f.read() + include.encode()).hexdigest()[:16]
-    lib = os.path.join(tempfile.gettempdir(), "rqutils-metal-ffi", f"libmetal_ffi-{key}.dylib")
-    if not os.path.exists(lib):
-        os.makedirs(os.path.dirname(lib), exist_ok=True)
-        cmd = ["xcrun", "clang++", "-std=c++17", "-O2", "-fobjc-arc", "-shared", f"-I{include}"]
-        cmd += ["-framework", "Metal", "-framework", "Foundation", "-o", lib, SOURCE]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if result.returncode != 0:
-            raise RuntimeError(f"build failed:\n{result.stderr}")
-    return lib
-
-
-LIB = ctypes.cdll.LoadLibrary(build())
 jax.ffi.register_ffi_target("metal_negate", jax.ffi.pycapsule(LIB.MetalNegate), platform="cpu")
 
 

@@ -14,7 +14,14 @@ Arms (``--arms``), one solve each per repeat, alternating:
 * ``device``  -- ``aligned`` converting f64 on the device (``mlx_fixed.DeviceMatvec``): ``encode`` is then the
   upload of the raw words and ``decode`` a byte view of the download;
 * ``reuse``   -- ``device`` uploading into a persistent buffer per width, a lone launch's output returned
-  uncopied (``DeviceMatvec(reuse=True)``). Device arms also split ``kernel`` by launch width.
+  uncopied (``DeviceMatvec(reuse=True)``). Device arms also split ``kernel`` by launch width;
+* ``ffi``     -- ``device``'s kernel as a ``jax.ffi`` call on XLA's own buffers (``metal_pairs.py``), no
+  ``pure_callback``. Its solve splits into the handler's ``wrap`` (the cache lookups), ``submit`` (submit to
+  complete) and ``other``, and its width lines give the GPU's own time. Needs no mlx.
+
+Before timing, ``ffi`` is checked on the fixture's operator against a scipy matvec, in ulps of each row's
+``sum |term|``, for real and complex vectors of widths 1-3; its real variant against its complex one's real
+part, bit for bit; and, when mlx is present, against ``DeviceMatvec``, bit for bit.
 
 Both build the same operator (``_sparse_operator``) and run the same check (``_sparse_residual``, the
 host recomputation ``sqd`` runs, which reads none of the operator, then ``_checked_eigval``), so an arm
@@ -25,7 +32,8 @@ and upload), ``kernel`` and ``decode`` (download and limbs to complex128), and `
 own work plus the callback's dispatch.
 
 Run: uv run --with mlx python poc/sparse/mlx_solve.py [--patterns type1 type2] [--log2-sizes 17 21]
-     [--repeats 3] [--arms pairs fixed aligned device reuse] [--oracle-log2 14]
+     [--repeats 3] [--arms pairs fixed aligned device reuse ffi] [--oracle-log2 14]
+     (``ffi`` alone needs no mlx: uv run python poc/sparse/mlx_solve.py --arms pairs ffi)
 """
 
 import argparse
@@ -34,6 +42,7 @@ import logging
 import os
 import sys
 import time
+from typing import Any
 
 import jax
 
@@ -41,6 +50,7 @@ jax.config.update("jax_enable_x64", True)
 
 import jax.numpy as jnp
 import numpy as np
+import scipy.sparse
 from scipy.sparse.linalg import eigsh
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # poc/
@@ -58,7 +68,7 @@ parser.add_argument("--num-qubits", type=int, default=60)
 parser.add_argument("--patterns", nargs="+", default=["type1", "type2"])
 parser.add_argument("--delta", type=float, default=0.5)
 parser.add_argument("--log2-sizes", type=int, nargs="+", default=[17, 21])
-ARMS = ["pairs", "fixed", "aligned", "device", "reuse"]
+ARMS = ["pairs", "fixed", "aligned", "device", "reuse", "ffi"]
 parser.add_argument("--arms", nargs="+", default=ARMS, choices=ARMS)
 parser.add_argument(
     "--repeats", type=int, default=3, help="timed solves per arm, after one warm-up"
@@ -68,9 +78,14 @@ parser.add_argument(
 )
 options = parser.parse_args()
 
-if set(options.arms) - {"pairs"}:
-    mlx_fixed = importlib.import_module("mlx_fixed")  # poc/sparse/, the script's directory
+MLX_ARMS = set(options.arms) - {"pairs", "ffi"}
+mlx_fixed = importlib.import_module("mlx_fixed")  # poc/sparse/, the script's directory
+if mlx_fixed.mx is not None:
     mlx_fixed.mx.set_default_device(mlx_fixed.mx.gpu)
+elif MLX_ARMS:
+    raise SystemExit(f"arms {sorted(MLX_ARMS)} need mlx: uv run --with mlx python ...")
+if "ffi" in options.arms:
+    metal_pairs = importlib.import_module("metal_pairs")
 
 #: ``sqd``'s defaults, which both arms use and ``_checked_eigval`` checks against.
 TOLS = {"maxiter": 1000, "atol": 0.0, "rtol": None, "prefilter": (32, 2)}
@@ -100,31 +115,104 @@ def apply_callback(vec, d0):
     return jax.pure_callback(host_apply, jax.ShapeDtypeStruct(vec.shape, vec.dtype), vec)
 
 
-@jax.jit(static_argnames=["maxiter", "prefilter"])
-def run_fixed(hamiltonian, states_u, d0, maxiter, atol, rtol, prefilter):
-    """``_run_sparse`` single-device, with :func:`apply_callback` as the operator."""
-    return _solve(
-        hamiltonian,
-        states_u,
-        apply_callback,
-        (d0,),
-        lambda: d0,
-        None,
-        None,
-        return_eigvec=True,
-        maxiter=maxiter,
-        atol=atol,
-        rtol=rtol,
-        prefilter=prefilter,
-        log_level=logging.INFO,
-        check_residual=False,
-    )
+def apply_ffi(vec, d0):
+    """``_solve``'s ``apply`` for the ``ffi`` arm: the handler applies the operator last loaded."""
+    del d0
+    return metal_pairs.apply(vec)
+
+
+def make_run(apply):
+    """``_run_sparse`` single-device, jitted, with ``apply`` as the operator."""
+
+    @jax.jit(static_argnames=["maxiter", "prefilter"])
+    def run(hamiltonian, states_u, d0, maxiter, atol, rtol, prefilter):
+        return _solve(
+            hamiltonian,
+            states_u,
+            apply,
+            (d0,),
+            lambda: d0,
+            None,
+            None,
+            return_eigvec=True,
+            maxiter=maxiter,
+            atol=atol,
+            rtol=rtol,
+            prefilter=prefilter,
+            log_level=logging.INFO,
+            check_residual=False,
+        )
+
+    return run
+
+
+RUN = {"callback": make_run(apply_callback), "ffi": make_run(apply_ffi)}
 
 
 def fixture(pattern, log2):
     n = options.num_qubits
     ham = PauliSumXZ.from_paulisum(xxz(n, options.delta, *patterns(n)[pattern]))
     return ham, hamming_shells(n, 1 << log2, np.random.default_rng(0))
+
+
+def entries(operator):
+    """``(d0, i, j, d)`` on the host, flat, without the library's padding (equal endpoints, zero factor)."""
+    d0, i, j, d = (np.asarray(a).ravel() for a in operator)
+    keep = d != 0
+    return d0, i[keep], j[keep], d[keep]
+
+
+def ulps(got, ref, scale):
+    """The largest ``|got - ref|`` in ulps of ``scale``, each row's ``sum |term|``."""
+    return float(np.max(np.abs(got - ref) / (np.spacing(np.maximum(scale, 1e-300)))))
+
+
+def ffi_check(ham, states):
+    """The ``ffi`` matvec on this fixture's operator against scipy, its own complex variant and ``DeviceMatvec``."""
+    ham, states_p, size = _sqd_inputs(ham, states, None, False, Matvec.PAIRS, 0.0, None, (32, 2))
+    states_u = uniquify_states(states_p, size)
+    op = entries(_sparse_operator(ham, states_u, _group_pairs(ham, states_u)))
+    d0, i, j, d = op
+    n = len(d0)
+    a = scipy.sparse.coo_array(
+        (
+            np.concatenate([d, np.conj(d), d0]),
+            (np.concatenate([i, j, np.arange(n)]), np.concatenate([j, i, np.arange(n)])),
+        ),
+        shape=(n, n),
+    ).tocsr()
+    absa = abs(a)
+    loaded = metal_pairs.Operator(op)
+    device = mlx_fixed.DeviceMatvec(op) if mlx_fixed.mx is not None else None
+    rng = np.random.default_rng(5)
+    worst, same_real, same_device = 0.0, True, device is not None
+    matvec = jax.jit(metal_pairs.apply)
+    for width in (1, 2, 3):
+        vc = rng.standard_normal((width, n)) + 1j * rng.standard_normal((width, n))
+        yc = np.asarray(matvec(jnp.asarray(vc)))
+        yr = np.asarray(matvec(jnp.asarray(vc.real)))
+        scale = (absa @ np.abs(vc).T).T
+        worst = max(
+            worst, ulps(yc.real, (a @ vc.T).T.real, scale), ulps(yc.imag, (a @ vc.T).T.imag, scale)
+        )
+        worst = max(worst, ulps(yr, (a @ vc.real.T).T.real, (absa @ np.abs(vc.real).T).T))
+        if not np.any(d.imag) and not np.any(d0.imag):
+            ycr = np.asarray(matvec(jnp.asarray(vc.real.astype(np.complex128))))
+            same_real &= np.array_equal(
+                yr.view(np.uint64), np.ascontiguousarray(ycr.real).view(np.uint64)
+            )
+        if device is not None:
+            same_device &= np.array_equal(
+                yc.view(np.uint64), np.asarray(device(vc)).view(np.uint64)
+            )
+    stats = loaded.stats()
+    print(
+        f"  ffi check: worst {worst:.2f} ulp of the row's sum |term| against scipy over widths 1-3;"
+        f" real variant {'bit-identical to' if same_real else 'DIFFERS from'} the complex one's real part;"
+        f" DeviceMatvec {'not run (no mlx)' if device is None else 'bit-identical' if same_device else 'DIFFERS'};"
+        f" wraps widened to whole pages {stats['rounded']:.0f}, copied {stats['copied']:.0f}",
+        flush=True,
+    )
 
 
 def staged(ham, states, arm):
@@ -134,16 +222,19 @@ def staged(ham, states, arm):
     states_u = jax.block_until_ready(uniquify_states(states_p, size))
     pairs = _group_pairs(ham, states_u)  # one search for the build and the check, as sqd
     operator = jax.block_until_ready(_sparse_operator(ham, states_u, pairs))
-    if arm != "pairs":
-        d0, i, j, d = (np.asarray(a).ravel() for a in operator)
-        keep = d != 0  # the library's padding: equal endpoints, zero factor
+    if arm == "ffi":
+        op = entries(operator)
+        HOST[:] = [metal_pairs.Operator(op)]
+        operator = (jnp.asarray(op[0]),)
+    elif arm != "pairs":
+        op = entries(operator)
         kind = {"fixed": "FixedMatvec", "aligned": "AlignedMatvec"}.get(arm, "DeviceMatvec")
         kwargs = {"reuse": True} if arm == "reuse" else {}
-        HOST[:] = [getattr(mlx_fixed, kind)((d0, i[keep], j[keep], d[keep]), **kwargs)]
-        operator = (jnp.asarray(d0),)
+        HOST[:] = [getattr(mlx_fixed, kind)(op, **kwargs)]
+        operator = (jnp.asarray(op[0]),)
     t1 = time.perf_counter()
     if arm != "pairs":
-        result = run_fixed(ham, states_u, operator[0], **TOLS)
+        result = RUN["ffi" if arm == "ffi" else "callback"](ham, states_u, operator[0], **TOLS)
     else:
         result = _run_sparse(ham, states_u, operator, size, True, **TOLS)
     result = jax.block_until_ready(result)
@@ -158,11 +249,19 @@ def staged(ham, states, arm):
     ) as exc:  # unconverged or a failed residual check: the arm's result, not a crash
         eigval = f"{type(exc).__name__}: {str(exc).split('.')[0]}"
     t3 = time.perf_counter()
-    stages = {"build": t1 - t0, "solve": t2 - t1, "check": t3 - t2}
+    stages: dict[str, Any] = {"build": t1 - t0, "solve": t2 - t1, "check": t3 - t2}
     if arm != "pairs":
-        stages |= HOST[0].seconds
-        stages["rest"] = stages["solve"] - sum(HOST[0].seconds.values())
+        seconds = HOST[0].seconds
+        stages |= seconds
+        stages["rest"] = stages["solve"] - sum(seconds.values())
         stages["columns"] = HOST[0].columns
+        stages["parts"] = list(seconds)
+        if arm == "ffi":
+            s = HOST[0].stats()
+            stages |= {
+                k: s[k]
+                for k in ("hits_in", "misses_in", "hits_out", "misses_out", "rounded", "copied")
+            }
         for width, (calls, seconds) in getattr(HOST[0], "widths", {}).items():
             stages[f"calls{width}"], stages[f"kernel{width}"] = calls, seconds
     return eigval, ITERATIONS[-1], stages
@@ -175,6 +274,8 @@ def measure(pattern, log2):
     if log2 <= options.oracle_log2:
         oracle = float(eigsh(hproj(ham, states), k=1, which="SA", return_eigenvectors=False)[0])
         print(f"  oracle (hproj + eigsh) {oracle:.12f}", flush=True)
+    if "ffi" in options.arms:
+        ffi_check(ham, states)
     runs = {arm: [] for arm in options.arms}
     for arm in options.arms:  # warm-up: compile, and the first Metal kernel build
         staged(ham, states, arm)
@@ -187,7 +288,8 @@ def measure(pattern, log2):
     base = np.median([r[2]["solve"] for r in runs["pairs"]]) if "pairs" in runs else None
     for arm, rs in runs.items():
         eigval, iters = rs[0][0], sorted({r[1] for r in rs})
-        med = {k: float(np.median([r[2][k] for r in rs])) for k in rs[0][2]}
+        parts = rs[0][2].get("parts", [])
+        med = {k: float(np.median([r[2][k] for r in rs])) for k in rs[0][2] if k != "parts"}
         if not isinstance(eigval, float):
             print(f"  {arm:7s} FAILED after {iters} iterations: {eigval}", flush=True)
             continue
@@ -205,10 +307,17 @@ def measure(pattern, log2):
             per = med["columns"] / max(iters)
             print(
                 "        solve = "
-                + " + ".join(f"{k} {med[k]:.3f}s" for k in ("encode", "kernel", "decode", "rest"))
+                + " + ".join(f"{k} {med[k]:.3f}s" for k in [*parts, "rest"])
                 + f"; {med['columns']:.0f} columns applied, {per:.2f} per iteration",
                 flush=True,
             )
+            if arm == "ffi":
+                print(
+                    f"        cache: input hit {med['hits_in']:.0f} / miss {med['misses_in']:.0f}, output hit"
+                    f" {med['hits_out']:.0f} / miss {med['misses_out']:.0f}; widened to whole pages"
+                    f" {med['rounded']:.0f}, copied {med['copied']:.0f}",
+                    flush=True,
+                )
             for width in (1, 2):
                 if med.get(f"calls{width}"):
                     calls, sec = med[f"calls{width}"], med[f"kernel{width}"]

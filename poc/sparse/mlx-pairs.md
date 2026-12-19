@@ -788,6 +788,40 @@ matvec saves, not a matvec speedup. At `2^24` that is 5.5 ms per width-1 call an
 measured round trip inside a `type1` solve was 11.1 and 23.9 ms, so the saving there is likely larger than
 this microbenchmark's. The `cpu` arm negates on the CPU and is no baseline for the matvec.
 
+## 19. The `type1` matvec as a `jax.ffi` call: built, not yet run on the GPU
+
+**`mlx_solve.py`'s `ffi` arm runs §10's kernel in a `jax.ffi` handler on XLA's own buffers, so a matvec makes
+no copy and no `pure_callback` round trip.** The handler is `MetalPairs` in `metal_ffi/metal_ffi.mm`, driven by
+`poc/sparse/metal_pairs.py`:
+
+- **The kernel is `mlx_fixed.DEVICE_SOURCE`, unchanged.** It is compiled from the same strings with a Metal
+  signature around it, for widths 1 and 2. So on a complex vector it should be bit-identical to the `device` arm.
+- **A float64 vector runs a real variant.** It reads half the words and only the factors' real parts. `type1`
+  and `type2` solve on real vectors, so this halves the matvec's vector traffic against `device`, which
+  converted to complex. The result is the complex product's real part. It is bit-identical whenever the
+  factors are real, as they are here, since the dropped terms are skipped below any row's exponent.
+- **The operator is copied once per solve into Metal buffers**, timed in `build`. Loading clears the
+  wrapped-buffer cache, so pages pinned by one solve are held until the next load and no longer.
+- **A buffer that does not start on a page is widened to the pages it lies in.** Inside the solver's loop the
+  vectors are XLA temporaries, which §18 never saw, and may sit at any offset in a larger allocation. Every
+  page holding one of the buffer's bytes is mapped, and the kernel touches only the buffer's own bytes. If
+  Metal still refuses the memory, the call copies through Metal-owned buffers and counts it.
+- **Each call is one command buffer**, two columns per dispatch, so a width-3 batch is one submit.
+
+Before timing, the arm checks the handler's matvec on each fixture's operator:
+
+- against scipy, in ulps of each row's `sum |term|`, over real and complex vectors of widths 1–3;
+- its real variant against the complex one's real part, bit for bit;
+- with mlx present, against `DeviceMatvec`, bit for bit.
+
+The solve then reports the handler's time split into `wrap`, `submit` (submit to complete) and `other`, the
+cache's hits and misses, and how many buffers were widened or copied.
+
+**What ran here**: the library builds, and without a device the arm fails with the handler's error. The driver's
+check and reporting ran end to end against `DeviceMatvec` on the numpy stand-in, put in the handler's place:
+2.50 ulp at worst against scipy at `2^12`, with eigenvalues matching `pairs` to 5.3e-15 on `type1` and 1.8e-15
+on `type2`. That shows the driver works, not that the Metal source compiles: no Metal compiler is installed here.
+
 ## What it means
 
 **With its matvec on this Apple GPU, an `sqd` solve's solve stage is 4.0–5.5× the library's CPU `"pairs"` on
@@ -813,7 +847,8 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
    kernel XLA's own buffers would remove it. Those buffers are page-aligned and Metal wraps them in place (§18),
    and a cache of wrapped buffers removes the mapping cost
    on a hit (§18), safe in the one remap tested. With LRU eviction every call hits, leaving the kernel plus
-   0.2–0.9 ms against `pure_callback`'s 7.6–15.1 ms at `2^24`. The matvec is not rebuilt on it yet.
+   0.2–0.9 ms against `pure_callback`'s 7.6–15.1 ms at `2^24`. §19 rebuilds the matvec on it, not yet run
+   on the GPU.
 2. **`rest`, now the largest stage** (§11). §15 measured the vector operations: float64 emulated on the GPU
    is 2.95–3.79× JAX's CPU at `2^24` and 1.3–1.8× at `2^22`, which bounds a port at about 2.7× `pairs` on
    `type1` `2^24`. Building one is the second solver implementation CLAUDE.md warns against, and pays
@@ -860,7 +895,7 @@ arm is selected.
 | flag | default | meaning |
 | --- | --- | --- |
 | `--num-qubits`, `--patterns`, `--delta`, `--log2-sizes` | 60, `type1 type2`, 0.5, `17 21` | the fixture, as above |
-| `--arms` | `pairs fixed aligned device reuse` | the library's `"pairs"`; the solver with the global-scale, exponent-aligned, or device-converting kernel, the last with and without buffer reuse |
+| `--arms` | `pairs fixed aligned device reuse ffi` | the library's `"pairs"`; the solver with the global-scale, exponent-aligned, or device-converting kernel, the last with and without buffer reuse, or as a `jax.ffi` call (§19) |
 | `--repeats` | 3 | timed solves per arm, alternating, after one untimed warm-up solve each |
 | `--oracle-log2` | 14 | largest size checked against `hproj` + `eigsh` |
 
@@ -882,8 +917,9 @@ arm is selected.
 | `--widths` | `1 2` | columns per call |
 | `--rounds`, `--warmup`, `--inner` | 25, 3, 5 | as `mlx_pairs.py` |
 
-It builds its library into the temp directory, keyed by a hash of `metal_ffi/metal_ffi.mm` and jaxlib's FFI
-headers' path, so editing the source rebuilds it.
+`metal_build.py` builds the library both scripts load into the temp directory, keyed by a hash of
+`metal_ffi/metal_ffi.mm` and jaxlib's FFI headers' path, so editing the source rebuilds it. `mlx_solve.py`'s
+`ffi` arm needs no mlx; without it the check skips `DeviceMatvec`.
 
 The three MLX scripts load the kernels from `poc/sparse/mlx_fixed.py`. A solve that fails `_checked_eigval` is
 reported as `FAILED` with the error's first sentence, and the remaining arms still run.

@@ -9,15 +9,21 @@ so no compiler setting can change the result. ``poc/sparse/mlx-pairs.md`` §5 an
 That global scale makes the error absolute, and a solve with it did not converge (§8); use
 :class:`AlignedMatvec`, which gives each value its own exponent, for anything but the matvec benchmark.
 
-Importing this module imports ``mlx.core``, which raises without a Metal device.
+The kernels need ``mlx.core``, which raises without a Metal device; without it ``mx`` is ``None`` and only the
+sources and host-side layout (:func:`row_layout`, :func:`floating`) work, which is all ``metal_pairs.py`` reads.
 """
 
 import importlib
 import time
+from typing import Any
 
 import numpy as np
 
-mx = importlib.import_module("mlx.core")  # dynamic, so ty is clean without mlx installed
+mx: Any
+try:  # dynamic, so ty is clean without mlx installed
+    mx = importlib.import_module("mlx.core")
+except ImportError:  # also raised without a Metal device
+    mx = None
 
 SOURCE = """
     uint t = thread_position_in_grid.x;
