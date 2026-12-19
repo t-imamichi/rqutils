@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <algorithm>
 #include <mutex>
 #include <string>
@@ -101,7 +102,8 @@ extern "C" uint64_t MetalFfiObject(void* p) {
   return backing(p, object, offset) ? object : 0;
 }
 
-// Wrapped buffers kept across calls, keyed by address, reused only while the same VM object and offset back it.
+// Wrapped buffers kept across calls, keyed by address and size (XLA reuses one address for a (N,) and a (2, N)
+// result), reused only while the same VM object and offset back it.
 // Least recently used goes first: each entry pins its pages, freed by XLA or not.
 struct Wrapped {
   size_t bytes;
@@ -111,16 +113,17 @@ struct Wrapped {
   id<MTLBuffer> buffer;
 };
 static std::mutex cache_mutex;
-static std::unordered_map<uintptr_t, Wrapped> cache;
+static std::map<std::pair<uintptr_t, size_t>, Wrapped> cache;
 static uint64_t clock_tick = 0;
 constexpr size_t kCacheEntries = 16;
 
-// outcome: 1 hit; 0 not cached; -1 another VM object; -2 another offset; -3 another size; -4 object unknown.
+// outcome: 1 hit; 0 not cached; -1 another VM object; -2 another offset; -4 object unknown. (-3, another size,
+// is retired: the size is part of the key.)
 static id<MTLBuffer> wrap_cached(id<MTLDevice> device, void* p, size_t bytes, int& outcome) {
   uint64_t object = 0, offset = 0;
   bool known = backing(p, object, offset);
   std::lock_guard<std::mutex> lock(cache_mutex);
-  uintptr_t key = reinterpret_cast<uintptr_t>(p);
+  std::pair<uintptr_t, size_t> key{reinterpret_cast<uintptr_t>(p), bytes};
   auto it = cache.find(key);
   if (!known) {
     outcome = -4;
@@ -130,8 +133,6 @@ static id<MTLBuffer> wrap_cached(id<MTLDevice> device, void* p, size_t bytes, in
     outcome = -1;
   } else if (it->second.offset != offset) {
     outcome = -2;
-  } else if (it->second.bytes != bytes) {
-    outcome = -3;
   } else {
     outcome = 1;
     it->second.used = ++clock_tick;
@@ -212,8 +213,8 @@ extern "C" int64_t MetalFfiRemapTest(double* result) {
   }
   {
     std::lock_guard<std::mutex> lock(cache_mutex);
-    cache.erase(reinterpret_cast<uintptr_t>(in));
-    cache.erase(reinterpret_cast<uintptr_t>(out));
+    cache.erase({reinterpret_cast<uintptr_t>(in), bytes});
+    cache.erase({reinterpret_cast<uintptr_t>(out), bytes});
   }
   munmap(in, bytes);
   munmap(out, bytes);
