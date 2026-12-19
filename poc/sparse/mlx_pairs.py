@@ -29,13 +29,14 @@ Arms (``--arms``):
   and it is bit-reproducible. Accuracy is normwise; the output limbs are combined on the host, untimed.
 
 MLX arms run on ``--mlx-device`` (``gpu`` by default, unchunked: one scatter over every entry). Arms are
-interleaved per round, and each reports min/median ns/state and its max error relative to ``jax64``;
+interleaved in a shuffled order per round, each sample ``--inner`` back-to-back calls after an untimed one,
+and each reports min/median ns/state and its max error relative to ``jax64``;
 ``jax64`` itself is checked against ``hproj`` up to ``--oracle-log2``.
 
 MLX is not a dependency and needs a Metal device. Without one the MLX arms are skipped with a warning.
 
 Run: uv run --with mlx python poc/sparse/mlx_pairs.py [--patterns type1 type2] [--log2-sizes 17 21]
-     [--arms jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64 mlxkfx]
+     [--arms jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64 mlxkfx] [--inner 5]
 """
 
 import argparse
@@ -74,6 +75,12 @@ ARMS += ["mlxk", "mlxkd", "mlxk64", "mlxkd64", "mlxkfx"]
 parser.add_argument("--arms", nargs="+", default=ARMS, choices=ARMS)
 parser.add_argument("--rounds", type=int, default=25, help="interleaved timed rounds per arm")
 parser.add_argument("--warmup", type=int, default=3)
+parser.add_argument(
+    "--inner",
+    type=int,
+    default=5,
+    help="back-to-back calls per timed sample, after one untimed call",
+)
 parser.add_argument("--mlx-device", choices=["gpu", "cpu"], default="gpu")
 parser.add_argument(
     "--oracle-log2", type=int, default=15, help="largest size checked against hproj"
@@ -585,12 +592,17 @@ def measure(pattern, log2):
     for run, _ in thunks.values():  # compile and warm every arm before timing any
         for _ in range(options.warmup):
             run()
-    times = {arm: [] for arm in thunks}
+    # Shuffled per round, each sample re-warmed by an untimed call: a GPU arm run straight after a long
+    # CPU arm otherwise pays the GPU's clock ramp, 2-4x on an M5 Max (poc/sparse/mlx-pairs.md §6).
+    times, order = {arm: [] for arm in thunks}, np.random.default_rng(2)
     for _ in range(options.rounds):
-        for arm, (run, _) in thunks.items():
-            t0 = time.perf_counter()
+        for arm in order.permutation(list(thunks)):
+            run = thunks[arm][0]
             run()
-            times[arm].append(time.perf_counter() - t0)
+            t0 = time.perf_counter()
+            for _ in range(options.inner):
+                run()
+            times[arm].append((time.perf_counter() - t0) / options.inner)
 
     base = np.median(times["jax64"]) if "jax64" in times else None
     for arm, (run, wrap) in thunks.items():

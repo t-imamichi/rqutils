@@ -3,7 +3,8 @@
 `poc/sparse/mlx_pairs.py`, Apple M5 Max (18 CPU cores, 40 GPU cores, 64 GiB), jax 0.12.1 on the CPU, mlx
 0.33.0 on the GPU, 2026-12-19. §1–§3 were written at `d931f01` by a session that could not open the Metal
 device (`MTLCopyAllDevices()` returned none), so its MLX checks ran against a numpy stand-in. §4 is the
-user's GPU run of the same script at `d931f01`, default arguments, from their own terminal.
+user's GPU run of the same script at `d931f01`, default arguments, from their own terminal; §6 a second
+run at `dff0f61` that did not reproduce §4's GPU times, and the timing loop changed since.
 
 ## The question
 
@@ -133,7 +134,8 @@ connection, so their claims below are from search snippets and abstracts and are
 ## 4. On the GPU
 
 All twelve arms, one interleaved run, 25 rounds each; median ns/state of one `(2, N)` matvec, with the
-ratio against `jax64`:
+ratio against `jax64`. **One run, in a fixed arm order: §6 found the GPU times move 2–4× between runs, so
+treat the ratios between GPU arms as unreplicated.** The errors stand.
 
 | arm | `type1` `2^17` | `type1` `2^21` | `type2` `2^17` | `type2` `2^21` | err |
 | --- | --- | --- | --- | --- | --- |
@@ -187,10 +189,38 @@ and `2^17`, f64 level and tighter than df64's 1e-14. Its output is 12 `int64` li
 complex128 on the host; that decode is untimed, and is what a solver would have to do on the device instead.
 Per entry it reads the same 20 B as `mlxk64` (an index and four factor limbs) and gathers the same 32 B.
 
+## 6. A second run, and the GPU's run-to-run spread
+
+The user's run of `--arms jax64 mlxk mlxk64 mlxkfx` at `dff0f61`, median ns/state:
+
+| arm | `type1` `2^17` | `type1` `2^21` | `type2` `2^17` | `type2` `2^21` | err |
+| --- | --- | --- | --- | --- | --- |
+| `jax64` | 3.02 | 3.14 | 16.84 | 23.59 | reference |
+| `mlxk` | 1.49, 2.02× | 0.78, 4.03× | 8.33, 2.02× | 1.90, 12.43× | 3.4e-7 to 4.8e-7 |
+| `mlxk64` | 1.70, 1.77× | 0.49, 6.45× | 3.58, 4.71× | 4.40, 5.37× | 9.9e-15 to 2.1e-14 |
+| `mlxkfx` | 1.53, 1.97× | 0.51, 6.20× | 2.25, 7.50× | 1.42, 16.61× | 4.8e-16 to 9.4e-16 |
+
+- **`mlxkfx` is correct on the GPU at f64 level**, 4.8e-16 to 9.4e-16: the MSL compiled and the limb
+  arithmetic is exact, as §5's stand-in predicted.
+- **The GPU times did not reproduce §4.** `jax64` agrees across the two runs to 1–2%, but `mlxk` is
+  2.4–4.4× slower here (0.52 → 1.90 ns/state at `type2` `2^21`, 1.91 → 8.33 at `type2` `2^17`), and
+  `mlxk64` moves both ways (0.73 → 0.49 at `type1` `2^21`, 1.54 → 4.40 at `type2` `2^21`). Within this run
+  min and median differ by up to 1.8× (`mlxk` 1.06 against 1.90).
+- **The likeliest cause is the loop, not the kernels.** Each round ran the arms in a fixed order, and
+  `jax64` keeps the GPU idle for up to 50 ms. Here `mlxk` always ran straight after it, where it would pay
+  the GPU's clock ramp; in §4 it followed four other MLX arms. That is a hypothesis: no run has isolated it.
+- **So no ranking among the GPU arms is established**, including §4's "f32 fastest" and this run's
+  "fixed point fastest". What both runs agree on is that every row kernel beats `jax64` in every cell,
+  at least 1.8×, and by 5–17× at `type2` `2^21`.
+
+The loop now shuffles the arm order each round (seeded), gives each arm one untimed call per round to
+re-warm the device, and times `--inner` back-to-back calls per sample. Rerun before quoting any GPU ratio.
+
 ## What it means
 
-**The matvec gate is passed, at f64-class accuracy.** A df64 `"pairs"` matvec on this GPU is 1.9–15.4×
-JAX's f64 one on the same chip's CPU, growing with `N` and with entries per state. That reverses the
+**The matvec gate is passed, at f64-class accuracy.** In two runs, both f64-class row kernels (df64 and
+fixed point) beat JAX's f64 `"pairs"` on the same chip's CPU in every cell, by at least 1.8× and by 5–17×
+at `type2` `2^21`. The exact ratios wait on a rerun under the new loop (§6). That reverses the
 premise of the deleted MLX port, though not its measurement: the port's 1.85× loss was per iteration of
 the whole solver at small `N` with a dense matvec, and nothing here has run a solver.
 
@@ -212,7 +242,8 @@ What a whole solve would need, and what is unmeasured:
 2. Sizes past `2^21`, toward spinchain's 20M, where `jax64` leaves cache and the GPU's bandwidth matters
    more.
 3. The row kernel's threadgroup is a fixed 256 and untuned.
-4. **`mlxkfx`, the integer-limb arm, is unrun on the GPU** (§5).
+4. **A rerun under the shuffled, re-warmed loop** (§6), twice, to settle the GPU arms' ranking and
+   the size of their win; and whether f32, df64 or fixed point is the kernel to build a solver on.
 
 ## The script
 
@@ -227,6 +258,7 @@ What a whole solve would need, and what is unmeasured:
 | `--arms` | all thirteen | any of `jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64 mlxkfx` |
 | `--rounds` | 25 | interleaved timed rounds per arm |
 | `--warmup` | 3 | untimed calls per arm before any timing |
+| `--inner` | 5 | back-to-back calls per timed sample, after one untimed call per arm per round |
 | `--mlx-device` | `gpu` | `gpu` or `cpu`, MLX's device for its arms |
 | `--oracle-log2` | 15 | largest size at which `jax64` is checked against `hproj` |
 
