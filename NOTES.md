@@ -2431,11 +2431,11 @@ over the complex carry per scan step, so cost is `O(N × steps)`. `_scan_add` no
 imaginary parts on CUDA only: GH200 2.5–17.9× per iteration, no temp cost, every sparse kernel past
 `"indices"` (cross-run); ungated, CPU ran 0.68–0.90× with +1 `out`, hence the gate. `poc/sparse/split.md` §1, §3, §4
 
-### sqd `"pairs"` in MLX: the CPU baseline is set, the GPU arms are unrun (2026-12-19)
+### sqd `"pairs"` on an Apple GPU: a df64 row kernel beats JAX's f64 CPU matvec 1.9–15.4× (2026-12-19)
 
-M5 Max CPU, matvec only: JAX f64 `"pairs"` 2.9–24 ns/state, f32 a further 1.07–1.32×; legacy `"ell"` 0.69–1.07×
-`"pairs"` at f64, 1.23× on `type2` at f32. The MLX arms (f32 scatter, ELL ops, a pull-style Metal kernel in f32 and df64)
-are checked against a numpy stand-in only, df64 at 6.5e-15 to 2.0e-14: no session has yet reached the Metal device. `poc/sparse/mlx-pairs.md` §1, §2
+M5 Max, matvec only, MLX 0.33: a pull-style Metal kernel (one thread per row, no atomics) in double-float
+runs 1.9–15.4× JAX f64 `"pairs"` at 1e-14 accuracy, and in f32 2.2–45×. No solver has been run on it;
+whether the win survives the solver's vector work is open. `poc/sparse/mlx-pairs.md` §4
 
 ## Warm starts, collectives and the eigenpair check (2026-09)
 

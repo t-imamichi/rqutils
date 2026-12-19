@@ -1,10 +1,9 @@
 # The `"pairs"` and `"ell"` matvecs in MLX against JAX on the CPU
 
-`poc/sparse/mlx_pairs.py`, Apple M5 Max (18 CPU cores, 40 GPU cores, 64 GiB), jax 0.12.1 on the CPU, at
-`90724fa` plus the ELL arms, 2026-12-19. **The MLX arms have not run on a GPU yet**: the session that wrote
-the script could not open the Metal device (`MTLCopyAllDevices()` returned no devices with or without the
-sandbox, and `import mlx.core` raises without one). So §1 is the JAX baseline alone, and §2 is the
-arithmetic check that ran in place of a GPU.
+`poc/sparse/mlx_pairs.py`, Apple M5 Max (18 CPU cores, 40 GPU cores, 64 GiB), jax 0.12.1 on the CPU, mlx
+0.33.0 on the GPU, 2026-12-19. §1–§3 were written at `d931f01` by a session that could not open the Metal
+device (`MTLCopyAllDevices()` returned none), so its MLX checks ran against a numpy stand-in. §4 is the
+user's GPU run of the same script at `d931f01`, default arguments, from their own terminal.
 
 ## The question
 
@@ -31,6 +30,7 @@ pairs (`_nonzero_pairs`) through `poc/sparse/legacy.py`'s builder, which as it w
 | `mlxk` | a Metal kernel (`mx.fast.metal_kernel`): one thread per row pulling its entries, CSR order, no atomics |
 | `mlxkd` | `mlxk` with rows ordered by degree, so a SIMD group's threads share a trip count |
 | `mlxk64` / `mlxkd64` | `mlxk` / `mlxkd` in double-float (df64): two float32 words per value, TwoSum/TwoProd with `fma` |
+| `mlxkfx` | `mlxk` in 53-bit fixed point on `int32` limbs, products and sums in `long`; diagonal folded in as an entry |
 
 The scatter-based MLX arms use an `(N, 2)` layout so each scatter indexes the leading axis. That layout
 lost on the CPU (`NOTES.md`, "sqd sparse kernels: a state-major `(N, 2)` gather layout loses on CPU"), and
@@ -130,25 +130,89 @@ connection, so their claims below are from search snippets and abstracts and are
   A two-f32 value moves the same 8 bytes as an f64, so a df64 SpMV is bound by the same traffic as an f64
   one. That is the case `mlxk64` tests.
 
+## 4. On the GPU
+
+All twelve arms, one interleaved run, 25 rounds each; median ns/state of one `(2, N)` matvec, with the
+ratio against `jax64`:
+
+| arm | `type1` `2^17` | `type1` `2^21` | `type2` `2^17` | `type2` `2^21` | err |
+| --- | --- | --- | --- | --- | --- |
+| `jax64` | 3.00 | 3.21 | 17.21 | 23.68 | reference |
+| `jax32` | 2.55, 1.17× | 2.35, 1.36× | 15.95, 1.08× | 20.58, 1.15× | 3.3e-7 to 4.6e-7 |
+| `mlx` | 1.62, 1.85× | 0.89, 3.58× | 9.01, 1.91× | 3.84, 6.17× | 3.2e-7 to 4.9e-7 |
+| `mlxs` | 1.57, 1.91× | 0.71, 4.53× | 2.80, 6.14× | 2.55, 9.30× | 3.3e-7 to 4.7e-7 |
+| `mlxr` | 1.77, 1.70× | 0.47, 6.77× | 2.66, 6.48× | 2.02, 11.72× | 2.9e-7 to 4.4e-7 |
+| `jell64` | 4.40, 0.68× | 4.46, 0.72× | 15.31, 1.12× | 26.19, 0.90× | 4e-16 to 9e-16 |
+| `jell32` | 3.53, 0.85× | 3.46, 0.93× | 14.13, 1.22× | 19.31, 1.23× | 9e-8 to 1.2e-7 |
+| `mlxell` | 2.65, 1.13× | 1.15, 2.78× | 11.65, 1.48× | 8.63, 2.74× | 8.6e-8 to 1.3e-7 |
+| **`mlxk`** | **1.37, 2.18×** | **0.32, 10.16×** | **1.91, 9.01×** | **0.52, 45.11×** | 3.4e-7 to 4.8e-7 |
+| `mlxkd` | 1.47, 2.05× | 0.53, 6.10× | 2.22, 7.76× | 1.65, 14.37× | 3.4e-7 to 4.8e-7 |
+| **`mlxk64`** | **1.57, 1.92×** | **0.73, 4.37×** | **2.93, 5.87×** | **1.54, 15.36×** | **9.9e-15 to 2.1e-14** |
+| `mlxkd64` | 1.71, 1.75× | 0.96, 3.33× | 3.28, 5.25× | 4.41, 5.37× | 9.9e-15 to 2.1e-14 |
+
+The df64 kernel printed `compiled with 2 of 2 pragmas`.
+
+- **Every error is what its precision predicts.** So MLX's `.at[].add` accumulates repeated indices,
+  complex64 scatter works on the GPU, the MSL compiles and matches its transcription, and df64 survived
+  compilation: 1e-14, not the 1e-7 a collapsed TwoSum would give.
+- **The f32 row kernel is the fastest arm in every cell**: 1.86–39.6× `jax32`, the like-for-like CPU
+  arm. At `type2` `2^21` it moves about 19.8M directed entries of ~28 B in 1.10 ms, roughly 500 GB/s,
+  which is near this chip's memory bandwidth.
+- **df64 costs 1.15–2.96× the f32 kernel and still beats `jax64` 1.9–15.4×**, at 1e-14 against complex128.
+  The gap to f32 widens with size, consistent with df64 moving twice the bytes.
+- **Row order beats degree order everywhere** (`mlxkd` 0.32–0.93× `mlxk`, worst at `type2` `2^21`).
+  Lex-ordered neighbouring rows share sources and write contiguously, which matters more than equal trip
+  counts within a SIMD group.
+- **Among the scatter arms, split parts beat complex64**, and the real-factor partition (`mlxr`) is the
+  best at `2^21`. All lose to the row kernel. MLX's ELL ops lose to both, paying for `(rows, w)` gathers.
+- At `2^17` every MLX arm sits at 0.18–0.23 ms whatever it computes, which looks like a dispatch floor, so
+  the small-size ratios understate the kernels.
+
+## 5. Fixed point on integer limbs
+
+Added after §4's run, so it has no GPU number. Each value of `vec` and of the factors is scaled by a power of
+two into (−1, 1), rounded to 52 fraction bits, and split into a signed 27-bit high limb and a 26-bit low limb
+stored as `int32`. The diagonal is folded in as one more entry per row so that everything shares one scale.
+The kernel multiplies limbs in `long` and keeps three accumulators per output (weights 2^52, 2^26, 1 of the
+product's 2^-104). With under about 50 entries per row every partial sum stays below 2^63, so all of it is
+exact.
+
+Integer addition is associative, so no compiler setting, fast math included, can change the result, and it
+is bit-reproducible run to run. That is the property luma.gl chose integer arithmetic for on Apple GPUs (§3).
+The trade is that accuracy is normwise: a component far below the vector's largest keeps fewer bits. The
+solver's residual is normwise too.
+
+Against the numpy stand-in (exact `int64`, as on the GPU) it matches `jax64` to 3.2e-16 to 8.4e-16 at `2^12`
+and `2^17`, f64 level and tighter than df64's 1e-14. Its output is 12 `int64` limbs per row, combined into
+complex128 on the host; that decode is untimed, and is what a solver would have to do on the device instead.
+Per entry it reads the same 20 B as `mlxk64` (an index and four factor limbs) and gathers the same 32 B.
+
 ## What it means
 
-Nothing yet about MLX. The baseline sets the bar: on this CPU the best f64 kernel is 2.9–24 ns/state, and
-the best f32 one 2.4–20 ns/state. An MLX arm needs to beat `jax64` by well over the 1.85× per-iteration
-penalty the old port measured before a solver port is worth starting. The comparison that isolates the
-GPU is against the faster of `jax32` and `jell32`, not against `jax64`.
+**The matvec gate is passed, at f64-class accuracy.** A df64 `"pairs"` matvec on this GPU is 1.9–15.4×
+JAX's f64 one on the same chip's CPU, growing with `N` and with entries per state. That reverses the
+premise of the deleted MLX port, though not its measurement: the port's 1.85× loss was per iteration of
+the whole solver at small `N` with a dense matvec, and nothing here has run a solver.
+
+What a whole solve would need, and what is unmeasured:
+
+- **The solver's vector work on the GPU in df64 too**, or a hybrid. `ground_locg`'s dot products and
+  updates are O(N) per iteration over about 7 vectors, unmeasured here; with the matvec 15× cheaper they
+  may become the larger cost, and converting `vec` to and from two-word form each matvec is a further O(N) pass. The
+  literature's advice (§3) is df64 in exactly these reductions, which is where its accuracy matters most.
+- **The per-iteration Python loop** MLX imposes, with no `while_loop`. At `2^21` a matvec is 1.5 ms, so
+  tens of microseconds of dispatch per op are a smaller share than they were in the old port.
+- **The host build** is the library's, unchanged; the CSR reordering adds one host sort.
 
 ## Open
 
-1. **Run the MLX arms on the GPU** from a terminal that can see the Metal device:
-   `uv run --with mlx python poc/sparse/mlx_pairs.py`. Check every f32 `err=` is around 1e-7 and every
-   df64 one around 1e-14 before reading a time: a much larger f32 one means `.at[].add` dropped repeated
-   indices or the kernel is wrong, and a df64 one near 1e-7 means fast math collapsed TwoSum.
-2. **The df64 cost against f32 on the same kernel** is the question the df64 arms answer: about 20 f32
-   operations per df64 multiply-add, against a kernel bound by memory latency, which may hide them.
-   Against `jax64` it is the only like-for-like accuracy comparison here.
-3. The kernel's threadgroup is a fixed 256 and its layout is not tuned; a sweep belongs after (1) shows
-   it worth tuning.
-4. Sizes past `2^21`, where the CPU's caches stop holding `vec`.
+1. **A whole-solve prototype**: `ground_locg`'s iteration in MLX with df64 vectors and the `mlxk64`
+   matvec, against `sqd(matvec=Matvec.PAIRS)`, judged on time to the same eigenvalue and on the true f64
+   residual. This decides whether the matvec win survives Amdahl.
+2. Sizes past `2^21`, toward spinchain's 20M, where `jax64` leaves cache and the GPU's bandwidth matters
+   more.
+3. The row kernel's threadgroup is a fixed 256 and untuned.
+4. **`mlxkfx`, the integer-limb arm, is unrun on the GPU** (§5).
 
 ## The script
 
@@ -160,7 +224,7 @@ GPU is against the faster of `jax32` and `jell32`, not against `jax64`.
 | `--patterns` | `type1 type2` | field patterns, as `poc/eigenpair_check_scale.patterns` |
 | `--delta` | 0.5 | XXZ anisotropy |
 | `--log2-sizes` | `17 21` | subspace sizes, Hamming shells around both Néel states |
-| `--arms` | all twelve | any of `jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64` |
+| `--arms` | all thirteen | any of `jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64 mlxkfx` |
 | `--rounds` | 25 | interleaved timed rounds per arm |
 | `--warmup` | 3 | untimed calls per arm before any timing |
 | `--mlx-device` | `gpu` | `gpu` or `cpu`, MLX's device for its arms |

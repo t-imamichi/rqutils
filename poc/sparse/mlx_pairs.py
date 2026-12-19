@@ -22,7 +22,11 @@ Arms (``--arms``):
 * ``mlxk64`` / ``mlxkd64`` -- ``mlxk`` / ``mlxkd`` in double-float (df64): each value an unevaluated sum
   of two ``float32`` words, TwoSum/TwoProd arithmetic with ``fma``, about 48 bits. Compiled with
   ``#pragma METAL fp math_mode(safe)`` and ``fp contract(off)``, dropping them one at a time if they fail
-  to compile; fast math may reassociate TwoSum away, which reads as an ``err=`` near 1e-7, not 1e-14.
+  to compile; fast math may reassociate TwoSum away, which reads as an ``err=`` near 1e-7, not 1e-14;
+* ``mlxkfx`` -- ``mlxk`` in 53-bit fixed point on integer limbs: ``vec`` and the factors (diagonal folded
+  in as one more entry per row) scaled by a power of two and split into ``int32`` limbs, products and sums
+  in ``long``. Integer arithmetic is exact and associative, so no compiler setting can change the result,
+  and it is bit-reproducible. Accuracy is normwise; the output limbs are combined on the host, untimed.
 
 MLX arms run on ``--mlx-device`` (``gpu`` by default, unchunked: one scatter over every entry). Arms are
 interleaved per round, and each reports min/median ns/state and its max error relative to ``jax64``;
@@ -31,7 +35,7 @@ interleaved per round, and each reports min/median ns/state and its max error re
 MLX is not a dependency and needs a Metal device. Without one the MLX arms are skipped with a warning.
 
 Run: uv run --with mlx python poc/sparse/mlx_pairs.py [--patterns type1 type2] [--log2-sizes 17 21]
-     [--arms jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64] [--rounds 25]
+     [--arms jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64 mlxkfx]
 """
 
 import argparse
@@ -66,7 +70,7 @@ parser.add_argument("--patterns", nargs="+", default=["type1", "type2"])
 parser.add_argument("--delta", type=float, default=0.5)
 parser.add_argument("--log2-sizes", type=int, nargs="+", default=[17, 21])
 ARMS = ["jax64", "jax32", "mlx", "mlxs", "mlxr", "jell64", "jell32", "mlxell"]
-ARMS += ["mlxk", "mlxkd", "mlxk64", "mlxkd64"]
+ARMS += ["mlxk", "mlxkd", "mlxk64", "mlxkd64", "mlxkfx"]
 parser.add_argument("--arms", nargs="+", default=ARMS, choices=ARMS)
 parser.add_argument("--rounds", type=int, default=25, help="interleaved timed rounds per arm")
 parser.add_argument("--warmup", type=int, default=3)
@@ -264,6 +268,49 @@ DF64_SOURCE = """
 """
 
 
+FIXED_SOURCE = """
+    uint t = thread_position_in_grid.x;
+    if (t >= N) return;
+    long acc[2][2][3] = {};  // [column][re, im][limb weight 2^52, 2^26, 1]
+    int e = start[t];
+    int stop = e + degree[t];
+    for (; e < stop; ++e) {
+        long frh = fr_hi[e], frl = fr_lo[e], fih = fi_hi[e], fil = fi_lo[e];
+        for (int b = 0; b < 2; ++b) {
+            int q = 2 * src[e] + b;
+            long vrh = vr_hi[q], vrl = vr_lo[q], vih = vi_hi[q], vil = vi_lo[q];
+            // re += fr * vr - fi * vi; im += fr * vi + fi * vr, each product as three limb products
+            acc[b][0][0] += frh * vrh - fih * vih;
+            acc[b][0][1] += frh * vrl + frl * vrh - fih * vil - fil * vih;
+            acc[b][0][2] += frl * vrl - fil * vil;
+            acc[b][1][0] += frh * vih + fih * vrh;
+            acc[b][1][1] += frh * vil + frl * vih + fih * vrl + fil * vrh;
+            acc[b][1][2] += frl * vil + fil * vrl;
+        }
+    }
+    for (int b = 0; b < 2; ++b) {
+        for (int k = 0; k < 3; ++k) {
+            out_re[(2 * t + b) * 3 + k] = acc[b][0][k];
+            out_im[(2 * t + b) * 3 + k] = acc[b][1][k];
+        }
+    }
+"""
+#: Fixed-point fraction bits and the low limb's width: 53 = 27 + 26, every limb product within ``long``.
+FIXED_BITS, LOW_BITS = 52, 26
+
+
+def fixed(a, scale):
+    """``a / scale`` as ``FIXED_BITS``-bit fixed point split into ``int32`` limbs ``(hi, lo)``, ``lo >= 0``."""
+    q = np.rint(np.ascontiguousarray(a, np.float64) / scale * 2.0**FIXED_BITS).astype(np.int64)
+    return (q >> LOW_BITS).astype(np.int32), (q & ((1 << LOW_BITS) - 1)).astype(np.int32)
+
+
+def pow2_above(*arrays):
+    """The smallest power of two above every ``|a|``, so each scaled value lies in ``(-1, 1)``."""
+    peak = max(float(np.max(np.abs(a))) for a in arrays)
+    return 2.0 ** (np.floor(np.log2(peak)) + 1)
+
+
 def df64(a):
     """``a`` as two ``float32`` words, ``hi + lo``: about 48 of float64's 53 bits."""
     a = np.ascontiguousarray(a, np.float64)
@@ -402,6 +449,56 @@ def mlx_row64_arm(op, vec, by_degree):
     return thunk(lambda: call(kernel), []), wrap
 
 
+def mlx_fixed_arm(op, vec):
+    """The fixed-point row kernel: the diagonal as each row's first entry, ``vec`` and factors in limbs."""
+    d0, i, j, d = op
+    n = len(d0)
+    rows = np.arange(n, dtype=np.int32)
+    target = np.concatenate([i, j, rows])
+    src = np.concatenate([j, i, rows])
+    f = np.concatenate([d, np.conj(d), d0])
+    perm = np.argsort(target, kind="stable")
+    src, f = src[perm].astype(np.int32), f[perm]
+    degree = np.bincount(target, minlength=n).astype(np.int32)
+    start = (np.cumsum(degree) - degree).astype(np.int32)
+    sf, sv = pow2_above(f.real, f.imag), pow2_above(vec.real, vec.imag)
+    v = vec.T  # (N, 2), as the other row kernels
+    limbs = [*fixed(v.real, sv), *fixed(v.imag, sv), *fixed(f.real, sf), *fixed(f.imag, sf)]
+    vr_hi, vr_lo, vi_hi, vi_lo, fr_hi, fr_lo, fi_hi, fi_lo = (mx.array(a) for a in limbs)
+    arrays = [vr_hi, vr_lo, vi_hi, vi_lo, mx.array(start), mx.array(degree), mx.array(src)]
+    arrays += [fr_hi, fr_lo, fi_hi, fi_lo]
+    names = ["vr_hi", "vr_lo", "vi_hi", "vi_lo", "start", "degree", "src"]
+    names += ["fr_hi", "fr_lo", "fi_hi", "fi_lo"]
+    kernel = KERNELS.setdefault(
+        "fixed",
+        mx.fast.metal_kernel(
+            name="pairs_rows_fixed",
+            input_names=names,
+            output_names=["out_re", "out_im"],
+            source=FIXED_SOURCE,
+        ),
+    )
+
+    def fn():
+        return kernel(
+            inputs=arrays,
+            template=[("N", n)],
+            grid=(n, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n, 2, 3), (n, 2, 3)],
+            output_dtypes=[mx.int64, mx.int64],
+        )
+
+    # Limb k of a product of two 2^-52-scaled values weighs 2^(52 - 26k) of 2^-104.
+    weights = 2.0 ** -np.array([FIXED_BITS, FIXED_BITS + LOW_BITS, FIXED_BITS + 2 * LOW_BITS])
+
+    def wrap(out):
+        re, im = ((np.asarray(o).astype(np.float64) * weights).sum(-1) for o in out)
+        return (sf * sv * (re + 1j * im)).T
+
+    return thunk(fn, []), wrap
+
+
 def mlx_arm(op, ell, vec, arm):
     """``(run, wrap)`` for an MLX arm: the thunk, and its output as a complex ``(2, N)`` array."""
     f32 = lambda a: mx.array(np.ascontiguousarray(a, np.float32))
@@ -409,6 +506,8 @@ def mlx_arm(op, ell, vec, arm):
         return mlx_row_arm(op, vec, arm == "mlxkd", f32)
     if arm in ("mlxk64", "mlxkd64"):
         return mlx_row64_arm(op, vec, arm == "mlxkd64")
+    if arm == "mlxkfx":
+        return mlx_fixed_arm(op, vec)
     if arm == "mlxell":
         return mlx_ell_arm(ell, vec, f32)
     d0, i, j, d = op
