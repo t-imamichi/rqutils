@@ -6,7 +6,7 @@
 (`MTLCopyAllDevices()` returned none), so §1–§3, §5, §8, §10 and §12's MLX checks ran against a numpy stand-in kept
 in `/tmp`, uncommitted. Every GPU number is the user's run from their own terminal: §4 at `d931f01`, §6 at
 `dff0f61` (which did not reproduce §4, after which the timing loop changed), §7 two runs at `d3e3fe2`, §9 at
-`70f39cf`, §11 at `b994af9`, §12 at `92f064d`.
+`70f39cf`, §11 at `b994af9`, §12 at `92f064d` and `b1e2696`.
 
 ## The question
 
@@ -453,9 +453,29 @@ time in `device`'s solve over `mlx_pairs.py`'s:
 | `type2` `2^17` | 2.17× | 1.68× |
 | `type2` `2^21` | 1.41× | 1.53× |
 
-So it is neither the launch mix nor host allocation. The idle-GPU hypothesis predicts exactly this per-launch
-slowdown, and `mlx_pairs.py --gap-ms` now tests it by sleeping, untimed, before every timed call. That
-test is not yet run.
+So it is neither the launch mix nor host allocation.
+
+**The GPU idling between launches is the cause.** The user's `mlx_pairs.py --arms mlxkdev mlxkdev1
+--log2-sizes 21` at `b1e2696`, back to back and with `--gap-ms 10` (an untimed sleep before every timed
+call), median ms per launch:
+
+| pattern | back to back, width 2 / 1 | `--gap-ms 10`, width 2 / 1 | slowdown, gap | slowdown, in the solve |
+| --- | --- | --- | --- | --- |
+| `type1` | 1.365 / 0.797 | 4.662 / 3.561 | 3.42× / 4.47× | 2.68× / 3.04× |
+| `type2` | 5.949 / 3.297 | 7.445 / 4.213 | 1.25× / 1.28× | 1.48× / 1.67× |
+
+The pause alone reproduces the in-solve slowdown's size: an overshoot on `type1` and 75–85% of it on `type2`.
+The solve's own gap is about the same, `rest` over launches being 9.8 ms on `type1` and 9.6 ms on `type2`. What
+differs is the launch length. A 1.4 ms `type1` launch ends before the clock has ramped, while a 6 ms `type2`
+one spends most of its run ramped. That the sleep overshoots on `type1` but undershoots on `type2` is
+unexplained. One candidate is that sleeping idles the whole chip where the solve keeps the CPU busy, but
+nothing has tested it. Back-to-back `type1` with no CPU arm interleaved is 1.365 ms, against 1.995 ms when
+`jax64` shared the rounds earlier in this section: the same effect, under another name.
+
+If launches ran inside the solve at back-to-back speed, `type2` `2^21`'s kernel stage would fall from 2.46 s
+to 1.59 s. That takes the solve stage from 3.69× to 4.27× `pairs`, and end to end from 2.53× to 2.76×. That is
+the ceiling on this lever. Neither Metal nor MLX exposes a GPU performance state, so reaching it means
+keeping the GPU busy between launches, which is what moving `rest` onto it would do (Open 1).
 
 **The build is not free either.** `device`'s build costs 1.8 s more than `pairs`' at `type2` `2^21`: the
 host CSR layout and its upload. Counting build, solve and check, that cell is 2.53× (`reuse` 2.56×), against
@@ -484,12 +504,13 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 1. **`rest`, now the largest stage** (§11). Moving the solver's vectors to the GPU needs f64-class vector
    arithmetic there (dot products and updates), which is the reduction-only use of df64 that §3's sources
    recommend, or an integer form. That is the second solver implementation CLAUDE.md warns against, so it
-   needs a measurement of how much of `rest` is vector work and how much is callback dispatch first.
+   needs a measurement of how much of `rest` is vector work and how much is callback dispatch first. It
+   would also keep the GPU from clocking down between launches (§12).
 2. **Sizes past `2^21`**, toward spinchain's 20M: `mlx_solve.py --arms pairs device --log2-sizes 22 23 24`.
    Whether the matvec's share of the solve, and so the ratio, grows with `N` is unmeasured.
-3. **Launches run 1.4–2.5× slower inside a solve than back to back** (§12), not from the launch mix or host
-   allocation. The idle-GPU test is `mlx_pairs.py --arms mlxkdev mlxkdev1 --gap-ms 10`. The row kernel's
-   threadgroup is also a fixed 256 and untuned.
+3. **Launches run 1.5–3.0× slower inside a solve than back to back**, because the GPU clocks down during the
+   CPU's ~10 ms between them (§12). Worth at most 4.27× solve-stage at `type2` `2^21`, against 3.69×. The row
+   kernel's threadgroup is also a fixed 256 and untuned.
 4. **The host build of the row layout**: 1.8 s at `type2` `2^21`, taking the end-to-end ratio from 3.69× to
    2.53× (§12). Building it from the sorted pairs on the device is unbuilt.
 5. **`body()`'s single-column matvec** is padded to two columns in `fixed`/`aligned`, wasting a quarter
