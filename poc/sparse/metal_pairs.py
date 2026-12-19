@@ -30,13 +30,13 @@ REAL_SOURCE = """
     if (t >= (uint)N) return;
     int e0 = start[t];
     int stop = e0 + degree[t];
-    int emax = -1000000;  // the row's largest product exponent, over every column
+    int emax[2] = {-1000000, -1000000};  // each column's largest product exponent in this row
     for (int e = e0; e < stop; ++e) {
         for (int b = 0; b < B; ++b) {
-            emax = max(emax, fr_e[e] + exponent_of(vbits[2u * (uint)(b * N + src[e]) + 1]));
+            emax[b] = max(emax[b], fr_e[e] + exponent_of(vbits[2u * (uint)(b * N + src[e]) + 1]));
         }
     }
-    long acc[2][3] = {};  // [column][limb weight 2^52, 2^26, 1], all times 2^emax
+    long acc[2][3] = {};  // [column][limb weight 2^52, 2^26, 1], all times 2^emax[column]
     for (int e = e0; e < stop; ++e) {
         long frh = fr_hi[e], frl = fr_lo[e];
         int efr = fr_e[e];
@@ -45,11 +45,11 @@ REAL_SOURCE = """
             long vrh, vrl;
             int evr;
             unpack(vbits[w], vbits[w + 1], vrh, vrl, evr);
-            add_product(acc[b], frh, frl, vrh, vrl, emax - efr - evr, 1);
+            add_product(acc[b], frh, frl, vrh, vrl, emax[b] - efr - evr, 1);
         }
     }
     for (int b = 0; b < B; ++b) {
-        uint2 re = assemble(acc[b][0], acc[b][1], acc[b][2], emax);
+        uint2 re = assemble(acc[b][0], acc[b][1], acc[b][2], emax[b]);
         uint w = 2u * (uint)(b * N + t);
         out[w] = re.x;
         out[w + 1] = re.y;
@@ -69,6 +69,8 @@ SOURCE = (
 STATS = [
     "calls", "columns", "handler", "wrap", "submit", "gpu", "calls1", "gpu1", "calls2", "gpu2",
     "calls_wider", "hits_in", "hits_out", "misses_in", "misses_out", "rounded", "copied",
+    "out_new", "out_other_object", "out_other_offset", "out_other_size", "out_unknown",
+    "in_addresses", "out_addresses",
 ]  # fmt: skip
 LIB.MetalPairsInit.restype = LIB.MetalPairsLoad.restype = ctypes.c_int64
 LIB.MetalPairsInit.argtypes = [ctypes.c_char_p]

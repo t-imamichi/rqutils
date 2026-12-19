@@ -21,7 +21,8 @@ Arms (``--arms``), one solve each per repeat, alternating:
 
 Before timing, ``ffi`` is checked on the fixture's operator against a scipy matvec, in ulps of each row's
 ``sum |term|``, for real and complex vectors of widths 1-3; its real variant against its complex one's real
-part, bit for bit; and, when mlx is present, against ``DeviceMatvec``, bit for bit.
+part, a width-2 call on columns ``2^30`` apart against each column alone, and, when mlx is present,
+``DeviceMatvec``, all bit for bit.
 
 Both build the same operator (``_sparse_operator``) and run the same check (``_sparse_residual``, the
 host recomputation ``sqd`` runs, which reads none of the operator, then ``_checked_eigval``), so an arm
@@ -185,7 +186,7 @@ def ffi_check(ham, states):
     loaded = metal_pairs.Operator(op)
     device = mlx_fixed.DeviceMatvec(op) if mlx_fixed.mx is not None else None
     rng = np.random.default_rng(5)
-    worst, same_real, same_device = 0.0, True, device is not None
+    worst, same_real, same_width, same_device = 0.0, True, True, device is not None
     matvec = jax.jit(metal_pairs.apply)
     for width in (1, 2, 3):
         vc = rng.standard_normal((width, n)) + 1j * rng.standard_normal((width, n))
@@ -201,6 +202,14 @@ def ffi_check(ham, states):
             same_real &= np.array_equal(
                 yr.view(np.uint64), np.ascontiguousarray(ycr.real).view(np.uint64)
             )
+        uneven = vc[:2] * np.array(
+            [[1.0], [2.0**-30]]
+        )  # columns 2^30 apart: each must round on its own
+        for part in (uneven, uneven.real):
+            alone = np.stack([np.asarray(matvec(jnp.asarray(c[None])))[0] for c in part])
+            same_width &= np.array_equal(
+                np.asarray(matvec(jnp.asarray(part))).view(np.uint64), alone.view(np.uint64)
+            )
         if device is not None:
             same_device &= np.array_equal(
                 yc.view(np.uint64), np.asarray(device(vc)).view(np.uint64)
@@ -209,6 +218,7 @@ def ffi_check(ham, states):
     print(
         f"  ffi check: worst {worst:.2f} ulp of the row's sum |term| against scipy over widths 1-3;"
         f" real variant {'bit-identical to' if same_real else 'DIFFERS from'} the complex one's real part;"
+        f" width-2 columns 2^30 apart {'each bit-identical to width 1' if same_width else 'DIFFER from width 1'};"
         f" DeviceMatvec {'not run (no mlx)' if device is None else 'bit-identical' if same_device else 'DIFFERS'};"
         f" wraps widened to whole pages {stats['rounded']:.0f}, copied {stats['copied']:.0f}",
         flush=True,
@@ -258,10 +268,7 @@ def staged(ham, states, arm):
         stages["parts"] = list(seconds)
         if arm == "ffi":
             s = HOST[0].stats()
-            stages |= {
-                k: s[k]
-                for k in ("hits_in", "misses_in", "hits_out", "misses_out", "rounded", "copied")
-            }
+            stages |= {k: s[k] for k in metal_pairs.STATS[11:]}  # the cache's counts onwards
         for width, (calls, seconds) in getattr(HOST[0], "widths", {}).items():
             stages[f"calls{width}"], stages[f"kernel{width}"] = calls, seconds
     return eigval, ITERATIONS[-1], stages
@@ -314,8 +321,11 @@ def measure(pattern, log2):
             if arm == "ffi":
                 print(
                     f"        cache: input hit {med['hits_in']:.0f} / miss {med['misses_in']:.0f}, output hit"
-                    f" {med['hits_out']:.0f} / miss {med['misses_out']:.0f}; widened to whole pages"
-                    f" {med['rounded']:.0f}, copied {med['copied']:.0f}",
+                    f" {med['hits_out']:.0f} / miss {med['misses_out']:.0f} (new {med['out_new']:.0f}, other object"
+                    f" {med['out_other_object']:.0f}, offset {med['out_other_offset']:.0f}, size"
+                    f" {med['out_other_size']:.0f}, unknown {med['out_unknown']:.0f}); {med['in_addresses']:.0f} input"
+                    f" / {med['out_addresses']:.0f} output addresses; widened to whole pages {med['rounded']:.0f},"
+                    f" copied {med['copied']:.0f}",
                     flush=True,
                 )
             for width in (1, 2):

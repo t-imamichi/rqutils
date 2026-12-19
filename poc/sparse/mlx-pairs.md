@@ -9,7 +9,7 @@ in `/tmp`, uncommitted. Every GPU number is the user's run from their own termin
 `dff0f61` (which did not reproduce §4, after which the timing loop changed), §7 two runs at `d3e3fe2`, §9 at
 `70f39cf`, §11 at `b994af9`, §12 at `92f064d` and `b1e2696`, §13 at `17f661b`, §15's GPU table after `a756c19`, §16 after
 `2cf1be7`, §18's GPU tables at `fa9046f`, `4fab7e3`,
-`3e01a89` and `3eb1f13`. §17 and §18 are this session's CPU measurements.
+`3e01a89` and `3eb1f13`, §19's at `5086f44`. §17 and §18 are this session's CPU measurements.
 
 ## The question
 
@@ -788,7 +788,7 @@ matvec saves, not a matvec speedup. At `2^24` that is 5.5 ms per width-1 call an
 measured round trip inside a `type1` solve was 11.1 and 23.9 ms, so the saving there is likely larger than
 this microbenchmark's. The `cpu` arm negates on the CPU and is no baseline for the matvec.
 
-## 19. The `type1` matvec as a `jax.ffi` call: built, not yet run on the GPU
+## 19. The matvec as a `jax.ffi` call: `type1` reaches 1.56× `pairs`' solve at `2^24`, and a width-2 defect
 
 **`mlx_solve.py`'s `ffi` arm runs §10's kernel in a `jax.ffi` handler on XLA's own buffers, so a matvec makes
 no copy and no `pure_callback` round trip.** The handler is `MetalPairs` in `metal_ffi/metal_ffi.mm`, driven by
@@ -822,6 +822,39 @@ check and reporting ran end to end against `DeviceMatvec` on the numpy stand-in,
 2.50 ulp at worst against scipy at `2^12`, with eigenvalues matching `pairs` to 5.3e-15 on `type1` and 1.8e-15
 on `type2`. That shows the driver works, not that the Metal source compiles: no Metal compiler is installed here.
 
+**On the GPU (the user's run at `5086f44`) `ffi` beat both `pairs` and `device` at every fixture**, at
+`pairs`' iteration counts and with eigenvalues 0 to 3.6e-15 from it. Solve seconds, medians of 3:
+
+| fixture | `pairs` | `device` (vs `pairs`) | `ffi` (vs `pairs`) | `ffi` = wrap + submit + rest | end to end, `device` / `ffi` |
+| --- | --- | --- | --- | --- | --- |
+| `type1` `2^21` | 3.536 | 3.670 (0.96×) | 3.202 (1.10×) | 0.088 + 1.064 + 2.052 | 0.95× / 1.05× |
+| `type1` `2^24` | 43.359 | 37.936 (1.14×) | 27.795 (1.56×) | 0.231 + 5.992 + 21.564 | 1.09× / 1.38× |
+| `type2` `2^21` | 20.369 | 5.544 (3.67×) | 4.407 (4.62×) | 0.152 + 1.815 + 2.426 | 2.74× / 3.18× |
+| `type2` `2^24` | 283.117 | 61.752 (4.58×) | 53.338 (5.31×) | 0.364 + 26.338 + 26.347 | 3.32× / 3.74× |
+
+- **`type1` `2^24` is at 1.56×, near §17's 1.69× ceiling for removing the host traffic.** The traffic is gone.
+  What is left is the solver's CPU work, `rest` at 21.6 s, and the matvec, `submit` at 6.0 s.
+- **The real variant halved the width-1 matvec on `type1`**: 6.27 ms of GPU time per launch at `2^24`, against
+  `device`'s 12.71 ms host-timed. It did not help `type2`'s, whose 4.7 entries per state make the kernel
+  arithmetic-bound: 38.8 ms GPU against 37.0 host-timed at `2^24`, and 74.1 against 65.0 at width 2. Why `ffi`'s
+  kernel is slower there is unmeasured. Candidates are `N` as a runtime constant where MLX compiles it in, and
+  XLA's 16 KiB pages behind a random gather where MLX's buffers may use larger ones.
+- **Input buffers hit the cache on all but 3 calls; output buffers on only 65**, the same count at every
+  fixture. Every miss pays the page mapping inside `submit`: `submit` exceeds GPU time by 1.3 s at `type1`
+  `2^24`, 3.3 ms per call, which is §18's uncached cost. The handler now counts each miss's reason and the
+  distinct addresses, for the next run. No buffer needed widening to whole pages, and none was copied.
+
+**The check found a defect in §10's kernel, shared with `device`**: a width-2 launch aligned both columns of a row
+to one exponent, the larger column's. A column much smaller than the other in some row was then rounded at the
+larger one's scale. At `type1` `2^24` the worst row was 2^24 ulp of its own `sum |term|` off (3.25–5 ulp
+elsewhere): random draws at 16.8M rows reach that ratio. On the stand-in, a column `2^24` smaller than its
+partner came out 1.9e9 ulp from the same column applied alone. Every solve above still matched `pairs`' iteration
+counts and eigenvalues, presumably because `ground_locg` batches vectors of similar scale. Each column now has
+its own exponent. On the stand-in a width-2 call is then bit-identical to each column alone at every ratio
+tried, up to `2^40`, and the worst error at `2^12` falls from 2.50 to 1.00 ulp. The check now tests this
+directly, with columns `2^30` apart. The timings above predate the fix, which adds one register per column and
+should not change them. `AlignedMatvec` (§8) still shares the exponent; it is superseded and left as measured.
+
 ## What it means
 
 **With its matvec on this Apple GPU, an `sqd` solve's solve stage is 4.0–5.5× the library's CPU `"pairs"` on
@@ -838,7 +871,9 @@ solver's own vector work became the cap.
 **Where it pays is set by the Hamiltonian, through the host traffic.** The matvec is most of `pairs`' solve on
 both patterns: 56% on `type1` at `2^24`, where the GPU kernel does it 3.7× faster (§17). On `type2`, with 4.7
 entries per state, that saving dwarfs the per-call copies and the GPU wins. On `type1`, with 0.4, the copies
-and callback round trips eat it, and the hybrid's solve stage is 0.97–1.09× `pairs`' (§16). f32 would be faster still, but it gives a 1e-7 matvec, which the repo has
+and callback round trips eat it, and the hybrid's solve stage is 0.97–1.09× `pairs`' (§16). A `jax.ffi` call removes that traffic: 1.56× in the
+solve and 1.38× end to end at `2^24`, near the 1.69× ceiling, after which the solver's CPU vector work is what
+remains (§19). f32 would be faster still, but it gives a 1e-7 matvec, which the repo has
 closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 
 ## Open
@@ -847,8 +882,8 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
    kernel XLA's own buffers would remove it. Those buffers are page-aligned and Metal wraps them in place (§18),
    and a cache of wrapped buffers removes the mapping cost
    on a hit (§18), safe in the one remap tested. With LRU eviction every call hits, leaving the kernel plus
-   0.2–0.9 ms against `pure_callback`'s 7.6–15.1 ms at `2^24`. §19 rebuilds the matvec on it, not yet run
-   on the GPU.
+   0.2–0.9 ms against `pure_callback`'s 7.6–15.1 ms at `2^24`. On it the `type1` solve reaches 1.56× (§19).
+   Its output buffers still miss the cache, about 1.3 s at `2^24`; the next run's miss reasons say why.
 2. **`rest`, now the largest stage** (§11). §15 measured the vector operations: float64 emulated on the GPU
    is 2.95–3.79× JAX's CPU at `2^24` and 1.3–1.8× at `2^22`, which bounds a port at about 2.7× `pairs` on
    `type1` `2^24`. Building one is the second solver implementation CLAUDE.md warns against, and pays

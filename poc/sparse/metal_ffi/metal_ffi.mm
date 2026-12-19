@@ -21,6 +21,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "xla/ffi/api/ffi.h"
 
@@ -303,7 +304,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(MetalNegate, NegateImpl,
 // Stats, cumulative since the last MetalPairsLoad; MetalPairsStats copies them out.
 enum {
   kCalls, kColumns, kHandler, kWrap, kSubmit, kGpu, kCalls1, kGpu1, kCalls2, kGpu2, kCallsWider, kHitsIn,
-  kHitsOut, kMissesIn, kMissesOut, kRounded, kCopied, kStats
+  kHitsOut, kMissesIn, kMissesOut, kRounded, kCopied, kOutNew, kOutObject, kOutOffset, kOutSize, kOutUnknown,
+  kInAddresses, kOutAddresses, kStats
 };
 struct PairsState {
   id<MTLComputePipelineState> pipelines[2][2] = {{nil, nil}, {nil, nil}};  // [complex][width - 1]
@@ -311,6 +313,7 @@ struct PairsState {
   int32_t n = 0;
   std::string error;
   double stats[kStats] = {};
+  std::unordered_set<uintptr_t> in_addresses, out_addresses;
 };
 static std::mutex pairs_mutex;
 static PairsState pairs;
@@ -363,6 +366,8 @@ extern "C" int64_t MetalPairsLoad(int64_t n, int64_t entries, const int32_t* con
   }
   pairs.n = static_cast<int32_t>(n);
   std::fill(pairs.stats, pairs.stats + kStats, 0.0);
+  pairs.in_addresses.clear();
+  pairs.out_addresses.clear();
   std::lock_guard<std::mutex> cache_lock(cache_mutex);
   cache.clear();
   return 0;
@@ -455,6 +460,11 @@ static ffi::Error PairsImpl(ffi::AnyBuffer x, ffi::Result<ffi::AnyBuffer> y) {
     s[kMissesIn] += hx != 1;
     s[kMissesOut] += hy != 1;
     s[kCopied] += copied;
+    if (hy != 1) s[kOutNew - hy] += 1;  // outcomes 0, -1, -2, -3, -4 in order
+    pairs.in_addresses.insert(reinterpret_cast<uintptr_t>(x.untyped_data()));
+    pairs.out_addresses.insert(reinterpret_cast<uintptr_t>(y->untyped_data()));
+    s[kInAddresses] = static_cast<double>(pairs.in_addresses.size());
+    s[kOutAddresses] = static_cast<double>(pairs.out_addresses.size());
   }
   pairs.stats[kHandler] += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   return ffi::Error::Success();

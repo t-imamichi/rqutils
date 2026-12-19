@@ -376,16 +376,16 @@ DEVICE_SOURCE = """
     if (t >= N) return;
     int e0 = start[t];
     int stop = e0 + degree[t];
-    int emax = -1000000;  // the row's largest product exponent, over every column
+    int emax[2] = {-1000000, -1000000};  // each column's largest product exponent in this row
     for (int e = e0; e < stop; ++e) {
         int efr = fr_e[e], efi = fi_e[e];
         for (int b = 0; b < B; ++b) {
             uint w = 4u * (uint)(b * N + src[e]);
             int evr = exponent_of(vbits[w + 1]), evi = exponent_of(vbits[w + 3]);
-            emax = max(emax, max(max(efr + evr, efi + evi), max(efr + evi, efi + evr)));
+            emax[b] = max(emax[b], max(max(efr + evr, efi + evi), max(efr + evi, efi + evr)));
         }
     }
-    long acc[2][2][3] = {};  // [column][re, im][limb weight 2^52, 2^26, 1], all times 2^emax
+    long acc[2][2][3] = {};  // [column][re, im][limb weight 2^52, 2^26, 1], all times 2^emax[column]
     for (int e = e0; e < stop; ++e) {
         long frh = fr_hi[e], frl = fr_lo[e], fih = fi_hi[e], fil = fi_lo[e];
         int efr = fr_e[e], efi = fi_e[e];
@@ -395,15 +395,15 @@ DEVICE_SOURCE = """
             int evr, evi;
             unpack(vbits[w], vbits[w + 1], vrh, vrl, evr);
             unpack(vbits[w + 2], vbits[w + 3], vih, vil, evi);
-            add_product(acc[b][0], frh, frl, vrh, vrl, emax - efr - evr, 1);
-            add_product(acc[b][0], fih, fil, vih, vil, emax - efi - evi, -1);
-            add_product(acc[b][1], frh, frl, vih, vil, emax - efr - evi, 1);
-            add_product(acc[b][1], fih, fil, vrh, vrl, emax - efi - evr, 1);
+            add_product(acc[b][0], frh, frl, vrh, vrl, emax[b] - efr - evr, 1);
+            add_product(acc[b][0], fih, fil, vih, vil, emax[b] - efi - evi, -1);
+            add_product(acc[b][1], frh, frl, vih, vil, emax[b] - efr - evi, 1);
+            add_product(acc[b][1], fih, fil, vrh, vrl, emax[b] - efi - evr, 1);
         }
     }
     for (int b = 0; b < B; ++b) {
-        uint2 re = assemble(acc[b][0][0], acc[b][0][1], acc[b][0][2], emax);
-        uint2 im = assemble(acc[b][1][0], acc[b][1][1], acc[b][1][2], emax);
+        uint2 re = assemble(acc[b][0][0], acc[b][0][1], acc[b][0][2], emax[b]);
+        uint2 im = assemble(acc[b][1][0], acc[b][1][1], acc[b][1][2], emax[b]);
         uint w = 4u * (uint)(b * N + t);
         out[w] = re.x;
         out[w + 1] = re.y;
@@ -444,7 +444,8 @@ class DeviceMatvec(AlignedMatvec):
 
     The kernel reads ``vec``'s ``(B, N)`` complex128 values as raw ``uint32`` words, extracting each value's
     sign, exponent and mantissa with integer operations, and writes f64 bits it assembles from each
-    row's integer sum, rounded to nearest, ties to even. The host only views bytes. Subnormals are read and
+    row's integer sum, rounded to nearest, ties to even, each column aligned to its own largest product (a
+    shared one rounded a small column at a large one's scale, §19). The host only views bytes. Subnormals are read and
     written as zero. ``B`` is a template parameter, so a single column runs at width 1. ``reuse=True`` writes
     uploads into one persistent buffer per width and returns a lone launch's output uncopied (§12).
     """
