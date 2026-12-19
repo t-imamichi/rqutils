@@ -6,7 +6,7 @@
 (`MTLCopyAllDevices()` returned none), so §1–§3, §5, §8, §10 and §12's MLX checks ran against a numpy stand-in kept
 in `/tmp`, uncommitted. Every GPU number is the user's run from their own terminal: §4 at `d931f01`, §6 at
 `dff0f61` (which did not reproduce §4, after which the timing loop changed), §7 two runs at `d3e3fe2`, §9 at
-`70f39cf`, §11 at `b994af9`, §12 at `92f064d` and `b1e2696`.
+`70f39cf`, §11 at `b994af9`, §12 at `92f064d` and `b1e2696`, §13 at `17f661b`.
 
 ## The question
 
@@ -481,6 +481,30 @@ keeping the GPU busy between launches, which is what moving `rest` onto it would
 host CSR layout and its upload. Counting build, solve and check, that cell is 2.53× (`reuse` 2.56×), against
 3.69× for the solve stage alone. This run's `pairs` solve, 24.1 s, was again slower than §9's 20.2 s.
 
+## 13. `2^22` and `2^23`: the solve stage reaches 4.1–4.4×, and the build becomes a quarter of the call
+
+The user's `mlx_solve.py --arms pairs device --log2-sizes 22 23` at `17f661b`, median seconds:
+
+| pattern, N | `pairs` build / solve / check | `device` build / solve / check | solve ratio | end-to-end ratio | build delta, share of `device` | iterations |
+| --- | --- | --- | --- | --- | --- | --- |
+| `type1` `2^22` | 1.223 / 8.878 / 1.049 | 1.715 / 9.113 / 1.047 | 0.97× | 0.94× | 0.49 s, 4% | 126 / 126 |
+| `type1` `2^23` | 2.568 / 14.670 / 2.217 | 3.494 / 15.355 / 2.047 | 0.96× | 0.93× | 0.93 s, 4% | 103 / 102 |
+| `type2` `2^22` | 2.951 / 47.428 / 1.385 | 7.038 / 10.784 / 1.442 | 4.40× | 2.69× | 4.09 s, 21% | 129 / 129 |
+| `type2` `2^23` | 5.724 / 85.808 / 2.625 | 14.640 / 20.884 / 2.796 | 4.11× | 2.46× | 8.92 s, 23% | 124 / 124 |
+
+- **Correct in every cell**: eigenvalues within 3.6e-15 of `pairs`', the residual check passed, and the
+  iteration counts match except for one off by 1.
+- **`type2`'s solve stage grows from 3.69× at `2^21` (§12) to 4.40× and 4.11×.** `pairs`' solve scales with
+  `N` (24.1, 47.4, 85.8 s). `device`'s `rest` does as well (3.5, 6.5, 11.5 s).
+- **`device`'s kernel grows faster than `N` from `2^22` to `2^23`**: 2.65× per width-2 launch (13.6 to 35.9
+  ms) and 2.16× per width-1 launch. That is unexplained, and it is why `2^23`'s ratio is below `2^22`'s.
+- **The host build is the end-to-end cap at these sizes.** `device`'s build costs 4.1–8.9 s more than `pairs`',
+  21–23% of its whole call on `type2`. Removing that difference entirely would make the end-to-end ratio
+  3.41× and 3.20×, against the measured 2.69× and 2.46×. Most of it is one stable argsort over `2N + 2E`
+  entries, run twice, because `AlignedMatvec` repeats `FixedMatvec`'s whole build. On synthetic `type2`
+  `2^21`-sized data the argsort is 4.5 s of the setup's 5.0 s.
+- **`type1` stays at 0.93–0.97×** end to end, with `rest` at 66–68% of the solve.
+
 ## What it means
 
 **With its matvec on this Apple GPU, an `sqd` solve's solve stage is 3.0–3.7× the library's CPU `"pairs"` at
@@ -506,13 +530,14 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
    recommend, or an integer form. That is the second solver implementation CLAUDE.md warns against, so it
    needs a measurement of how much of `rest` is vector work and how much is callback dispatch first. It
    would also keep the GPU from clocking down between launches (§12).
-2. **Sizes past `2^21`**, toward spinchain's 20M: `mlx_solve.py --arms pairs device --log2-sizes 22 23 24`.
-   Whether the matvec's share of the solve, and so the ratio, grows with `N` is unmeasured.
+2. **Sizes past `2^23`**, toward spinchain's 20M, and why the kernel grows faster than `N` from `2^22` to `2^23`
+   (§13).
 3. **Launches run 1.5–3.0× slower inside a solve than back to back**, because the GPU clocks down during the
    CPU's ~10 ms between them (§12). Worth at most 4.27× solve-stage at `type2` `2^21`, against 3.69×. The row
    kernel's threadgroup is also a fixed 256 and untuned.
-4. **The host build of the row layout**: 1.8 s at `type2` `2^21`, taking the end-to-end ratio from 3.69× to
-   2.53× (§12). Building it from the sorted pairs on the device is unbuilt.
+4. **The host build of the row layout**: 1.8–8.9 s at `type2` `2^21`–`2^23`, 21–23% of the call at the larger
+   two (§12, §13). Sorting only `j`, unstably (the row sum is exact, so entry order within a row cannot change
+   it), and building it once, measured 0.92 s against 2.41 s per layout on synthetic data. It is unbuilt.
 5. **`body()`'s single-column matvec** is padded to two columns in `fixed`/`aligned`, wasting a quarter
    of the kernel's work (§8). `device` runs it at width 1.
 6. The scatter, ELL and degree-ordered arms were not rerun under the new loop.
