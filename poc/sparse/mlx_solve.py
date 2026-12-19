@@ -12,7 +12,9 @@ Arms (``--arms``), one solve each per repeat, alternating:
 * ``fixed``   -- the same branch with ``_apply_pairs`` replaced by the callback to the global-scale kernel;
 * ``aligned`` -- the same with the exponent-aligned kernel (``mlx_fixed.AlignedMatvec``);
 * ``device``  -- ``aligned`` converting f64 on the device (``mlx_fixed.DeviceMatvec``): ``encode`` is then the
-  upload of the raw words and ``decode`` a byte view of the download.
+  upload of the raw words and ``decode`` a byte view of the download;
+* ``reuse``   -- ``device`` uploading into a persistent buffer per width, a lone launch's output returned
+  uncopied (``DeviceMatvec(reuse=True)``). Device arms also split ``kernel`` by launch width.
 
 Both build the same operator (``_sparse_operator``) and run the same check (``_sparse_residual``, the
 host recomputation ``sqd`` runs, which reads none of the operator, then ``_checked_eigval``), so an arm
@@ -23,7 +25,7 @@ and upload), ``kernel`` and ``decode`` (download and limbs to complex128), and `
 own work plus the callback's dispatch.
 
 Run: uv run --with mlx python poc/sparse/mlx_solve.py [--patterns type1 type2] [--log2-sizes 17 21]
-     [--repeats 3] [--arms pairs fixed aligned device] [--oracle-log2 14]
+     [--repeats 3] [--arms pairs fixed aligned device reuse] [--oracle-log2 14]
 """
 
 import argparse
@@ -56,7 +58,7 @@ parser.add_argument("--num-qubits", type=int, default=60)
 parser.add_argument("--patterns", nargs="+", default=["type1", "type2"])
 parser.add_argument("--delta", type=float, default=0.5)
 parser.add_argument("--log2-sizes", type=int, nargs="+", default=[17, 21])
-ARMS = ["pairs", "fixed", "aligned", "device"]
+ARMS = ["pairs", "fixed", "aligned", "device", "reuse"]
 parser.add_argument("--arms", nargs="+", default=ARMS, choices=ARMS)
 parser.add_argument(
     "--repeats", type=int, default=3, help="timed solves per arm, after one warm-up"
@@ -135,9 +137,9 @@ def staged(ham, states, arm):
     if arm != "pairs":
         d0, i, j, d = (np.asarray(a).ravel() for a in operator)
         keep = d != 0  # the library's padding: equal endpoints, zero factor
-        kind = {"fixed": "FixedMatvec", "aligned": "AlignedMatvec", "device": "DeviceMatvec"}[arm]
-        kind = getattr(mlx_fixed, kind)
-        HOST[:] = [kind((d0, i[keep], j[keep], d[keep]))]
+        kind = {"fixed": "FixedMatvec", "aligned": "AlignedMatvec"}.get(arm, "DeviceMatvec")
+        kwargs = {"reuse": True} if arm == "reuse" else {}
+        HOST[:] = [getattr(mlx_fixed, kind)((d0, i[keep], j[keep], d[keep]), **kwargs)]
         operator = (jnp.asarray(d0),)
     t1 = time.perf_counter()
     if arm != "pairs":
@@ -161,6 +163,8 @@ def staged(ham, states, arm):
         stages |= HOST[0].seconds
         stages["rest"] = stages["solve"] - sum(HOST[0].seconds.values())
         stages["columns"] = HOST[0].columns
+        for width, (calls, seconds) in getattr(HOST[0], "widths", {}).items():
+            stages[f"calls{width}"], stages[f"kernel{width}"] = calls, seconds
     return eigval, ITERATIONS[-1], stages
 
 
@@ -205,6 +209,13 @@ def measure(pattern, log2):
                 + f"; {med['columns']:.0f} columns applied, {per:.2f} per iteration",
                 flush=True,
             )
+            for width in (1, 2):
+                if med.get(f"calls{width}"):
+                    calls, sec = med[f"calls{width}"], med[f"kernel{width}"]
+                    print(
+                        f"        width {width}: {calls:.0f} launches, {sec:.3f}s, {1e3 * sec / calls:.3f} ms each",
+                        flush=True,
+                    )
 
 
 for pattern in options.patterns:

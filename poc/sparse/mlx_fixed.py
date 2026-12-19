@@ -428,12 +428,37 @@ class DeviceMatvec(AlignedMatvec):
     The kernel reads ``vec``'s ``(B, N)`` complex128 values as raw ``uint32`` words, extracting each value's
     sign, exponent and mantissa with integer operations, and writes f64 bits it assembles from each
     row's integer sum, rounded to nearest, ties to even. The host only views bytes. Subnormals are read and
-    written as zero. ``B`` is a template parameter, so a single column runs at width 1.
+    written as zero. ``B`` is a template parameter, so a single column runs at width 1. ``reuse=True`` writes
+    uploads into one persistent buffer per width and returns a lone launch's output uncopied (§12).
     """
+
+    def __init__(self, op, reuse=False):
+        super().__init__(op)
+        self.reuse = reuse
+        self.staging = {}  # width -> (device array, writable host view or None)
+        self.widths = {1: [0, 0.0], 2: [0, 0.0]}  # width -> [calls, kernel seconds]
 
     def upload(self, block):
         """A contiguous complex128 ``(B, N)`` block as the kernel's ``uint32`` words, on the device."""
-        return mx.array(np.ascontiguousarray(block, np.complex128).view(np.uint32).ravel())
+        words = np.ascontiguousarray(block, np.complex128).view(np.uint32).ravel()
+        if not self.reuse:
+            return mx.array(words)
+        if block.shape[0] not in self.staging:
+            arr = mx.zeros(words.shape, dtype=mx.uint32)
+            mx.eval(arr)
+            try:
+                view = np.frombuffer(memoryview(arr), dtype=np.uint32)
+            except TypeError:
+                view = None
+            self.staging[block.shape[0]] = (
+                arr,
+                view if view is not None and view.flags.writeable else None,
+            )
+        arr, view = self.staging[block.shape[0]]
+        if view is None:  # MLX exposed no writable buffer: a fresh copy, as without reuse
+            return mx.array(words)
+        np.copyto(view, words)  # the previous launch was evaluated, so nothing still reads it
+        return arr
 
     def launch_bits(self, bits, width):
         out = device_kernel()(
@@ -447,21 +472,33 @@ class DeviceMatvec(AlignedMatvec):
         mx.eval(out)
         return out
 
+    def apply_block(self, block):
+        """One launch on a ``(B <= 2, N)`` block, as a view of the kernel's output buffer."""
+        t0 = time.perf_counter()
+        bits = self.upload(block)
+        t1 = time.perf_counter()
+        raw = self.launch_bits(bits, block.shape[0])
+        t2 = time.perf_counter()
+        view = host_view(raw, block.size).reshape(block.shape)  # holds ``raw`` alive
+        t3 = time.perf_counter()
+        for stage, dt in zip(self.seconds, (t1 - t0, t2 - t1, t3 - t2), strict=True):
+            self.seconds[stage] += dt
+        self.widths[block.shape[0]][0] += 1
+        self.widths[block.shape[0]][1] += t2 - t1
+        return view
+
     def __call__(self, vec):
         vec = np.asarray(vec)
         flat = vec.reshape(-1, self.n)
-        out = np.empty(flat.shape, np.complex128)
-        for k in range(0, flat.shape[0], 2):
-            block = flat[k : k + 2]
-            t0 = time.perf_counter()
-            bits = self.upload(block)
-            t1 = time.perf_counter()
-            raw = self.launch_bits(bits, block.shape[0])
-            t2 = time.perf_counter()
-            out[k : k + 2] = host_view(raw, block.size).reshape(block.shape)
-            t3 = time.perf_counter()
-            for stage, dt in zip(self.seconds, (t1 - t0, t2 - t1, t3 - t2), strict=True):
-                self.seconds[stage] += dt
+        if self.reuse and flat.shape[0] <= 2:  # one launch: its buffer is returned uncopied
+            out = self.apply_block(flat)
+        else:
+            out = np.empty(flat.shape, np.complex128)
+            for k in range(0, flat.shape[0], 2):
+                view = self.apply_block(flat[k : k + 2])
+                t0 = time.perf_counter()
+                out[k : k + 2] = view
+                self.seconds["decode"] += time.perf_counter() - t0
         self.columns += flat.shape[0]
         out = out.reshape(vec.shape)
         return out if np.iscomplexobj(vec) else out.real.astype(vec.dtype)

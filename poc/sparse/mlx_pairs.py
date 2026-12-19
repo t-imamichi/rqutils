@@ -30,6 +30,7 @@ Arms (``--arms``):
 * ``mlxkal`` -- ``mlxkfx`` with an exponent per value, each row's products aligned to its largest before
   the integer sum: correctly rounded, and the form a solver can use (``mlx-pairs.md`` §8);
 * ``mlxkdev`` -- ``mlxkal`` reading and writing raw f64 bits, its conversions on the device (§10).
+* ``mlxkdev1`` -- ``mlxkdev`` launched at width 1, one column per call: the solver's single matvecs (§12).
 
 MLX arms run on ``--mlx-device`` (``gpu`` by default, unchunked: one scatter over every entry). Arms are
 interleaved in a shuffled order per round, each sample ``--inner`` back-to-back calls after an untimed one,
@@ -39,7 +40,7 @@ and each reports min/median ns/state and its max error relative to ``jax64``;
 MLX is not a dependency and needs a Metal device. Without one the MLX arms are skipped with a warning.
 
 Run: uv run --with mlx python poc/sparse/mlx_pairs.py [--patterns type1 type2] [--log2-sizes 17 21]
-     [--arms jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64 mlxkfx mlxkal mlxkdev] [--inner 5]
+     [--arms jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64 mlxkfx mlxkal mlxkdev mlxkdev1] [--inner 5]
 """
 
 import argparse
@@ -74,7 +75,7 @@ parser.add_argument("--patterns", nargs="+", default=["type1", "type2"])
 parser.add_argument("--delta", type=float, default=0.5)
 parser.add_argument("--log2-sizes", type=int, nargs="+", default=[17, 21])
 ARMS = ["jax64", "jax32", "mlx", "mlxs", "mlxr", "jell64", "jell32", "mlxell"]
-ARMS += ["mlxk", "mlxkd", "mlxk64", "mlxkd64", "mlxkfx", "mlxkal", "mlxkdev"]
+ARMS += ["mlxk", "mlxkd", "mlxk64", "mlxkd64", "mlxkfx", "mlxkal", "mlxkdev", "mlxkdev1"]
 parser.add_argument("--arms", nargs="+", default=ARMS, choices=ARMS)
 parser.add_argument("--rounds", type=int, default=25, help="interleaved timed rounds per arm")
 parser.add_argument("--warmup", type=int, default=3)
@@ -443,6 +444,13 @@ def mlx_arm(op, ell, vec, arm):
         view = mlx_fixed.host_view
         return (lambda: matvec.launch_bits(bits, 2)), (
             lambda out: view(out, vec.size).reshape(vec.shape)
+        )
+    if arm == "mlxkdev1":  # times column 0; column 1, launched once here, completes the err check
+        matvec = mlx_fixed.DeviceMatvec(op)
+        bits, rest = matvec.upload(vec[:1]), matvec(vec[1:])
+        view = mlx_fixed.host_view
+        return (lambda: matvec.launch_bits(bits, 1)), (
+            lambda out: np.concatenate([view(out, vec.shape[1])[None], rest])
         )
     if arm == "mlxell":
         return mlx_ell_arm(ell, vec, f32)

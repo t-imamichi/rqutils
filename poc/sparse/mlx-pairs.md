@@ -3,7 +3,7 @@
 `poc/sparse/mlx_pairs.py` (matvec only), `poc/sparse/mlx_solve.py` (whole solves) and their shared kernels in
 `poc/sparse/mlx_fixed.py`; Apple M5 Max (18 CPU cores, 40 GPU cores, 64 GiB), jax 0.12.1 on the CPU, mlx
 0.33.0 on the GPU, 2026-12-19. The session that wrote the scripts could not open the Metal device
-(`MTLCopyAllDevices()` returned none), so §1–§3, §5, §8 and §10's MLX checks ran against a numpy stand-in kept
+(`MTLCopyAllDevices()` returned none), so §1–§3, §5, §8, §10 and §12's MLX checks ran against a numpy stand-in kept
 in `/tmp`, uncommitted. Every GPU number is the user's run from their own terminal: §4 at `d931f01`, §6 at
 `dff0f61` (which did not reproduce §4, after which the timing loop changed), §7 two runs at `d3e3fe2`, §9 at
 `70f39cf`, §11 at `b994af9`.
@@ -383,12 +383,34 @@ mlxkal mlxkdev`. Median seconds of one solve:
 - **`rest` is now the largest stage at `2^21`**: 54% of the solve on `type2` and 65% on `type1`. It is the
   solver's own vector work in JAX on the CPU, plus callback dispatch.
 - **The kernel still runs slower inside the solve than in the benchmark.** 2.44 s for 510 columns is roughly
-  1.6× what `mlxkdev`'s 5.94 ms per two-column call would give. Allocating fresh buffers per call is the
-  likely cause; it is unmeasured.
+  1.6× what `mlxkdev`'s 5.94 ms per two-column call would give, if every call carried two columns. Most of
+  them do not (§12).
 
 The matvec benchmark: `mlxkdev` costs 1.08–1.27× `mlxkal` for the on-device conversions, with identical errors
 (3.5e-16 to 7.9e-16), and is 5.71–10.0× `jax64` at `2^21`. At `type1` `2^17` both MLX arms were noisy (`mlxkal`'s
 min 2.39 against median 4.14 ns/state, 3 of 25 paired wins), at a size where a call takes about 0.5 ms.
+
+## 12. The launch mix, and reusing the upload buffer
+
+`mlx_solve.py` now splits `kernel` by launch width, and the stand-in (§2) gives the mix exactly: **69
+width-1 launches plus one per iteration, and one width-2 launch per iteration**. That's the prefilter's
+single columns, the seed steps, and `body()`'s third matvec, against the batched pair. At §11's `type2`
+`2^21` (147 iterations) that is 216 width-1 and 147 width-2 launches, whose 216 + 294 = 510 columns are §11's
+measured total. A launch reads every entry's index and factor once whatever its width, so a width-1 launch
+costs more than half a width-2 one. If it cost as much, 363 launches at 5.94 ms would be 2.16 s, leaving
+1.13× of the 1.6× gap for buffer allocation or anything else. `mlx_pairs.py`'s `mlxkdev1` times the width-1
+launch alone.
+
+The `reuse` arm (`DeviceMatvec(reuse=True)`) tests the allocation side. It writes each upload into one
+persistent buffer per width, through a writable NumPy view of the MLX array's memory, falling back to a
+fresh copy if MLX exposes none. It also returns a lone launch's output as a view instead of copying it.
+The kernel's output buffer cannot be reused: `metal_kernel` allocates its outputs, and MLX's allocator
+already recycles freed buffers. On the stand-in `reuse` gives the same eigenvalue and iteration count as
+`device`, and its in-place path is the one taken. Since `encode` + `decode` were 0.57 s at `type2` `2^21`,
+that bounds what it can save there unless allocation also hides in `kernel`.
+
+GPU results are pending: `mlx_solve.py --arms pairs device reuse` and `mlx_pairs.py --arms jax64 mlxkdev
+mlxkdev1`.
 
 ## What it means
 
@@ -415,8 +437,8 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
    needs a measurement of how much of `rest` is vector work and how much is callback dispatch first.
 2. **Sizes past `2^21`**, toward spinchain's 20M: `mlx_solve.py --arms pairs device --log2-sizes 22 23 24`.
    Whether the matvec's share of the solve, and so the ratio, grows with `N` is unmeasured.
-3. The row kernel's threadgroup is a fixed 256 and untuned, and it allocates fresh buffers every call,
-   the likely cause of its 1.6× gap to the benchmark inside a solve (§11).
+3. The row kernel's threadgroup is a fixed 256 and untuned. Its 1.6× gap to the benchmark inside a solve
+   (§11) splits between the launch mix and allocation, pending §12's GPU run.
 4. **`body()`'s single-column matvec** is padded to two columns in `fixed`/`aligned`, wasting a quarter
    of the kernel's work (§8). `device` runs it at width 1.
 5. The scatter, ELL and degree-ordered arms were not rerun under the new loop.
@@ -431,7 +453,7 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 | `--patterns` | `type1 type2` | field patterns, as `poc/eigenpair_check_scale.patterns` |
 | `--delta` | 0.5 | XXZ anisotropy |
 | `--log2-sizes` | `17 21` | subspace sizes, Hamming shells around both Néel states |
-| `--arms` | all fifteen | any of `jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64 mlxkfx mlxkal mlxkdev` |
+| `--arms` | all sixteen | any of `jax64 jax32 mlx mlxs mlxr jell64 jell32 mlxell mlxk mlxkd mlxk64 mlxkd64 mlxkfx mlxkal mlxkdev mlxkdev1` |
 | `--rounds` | 25 | interleaved timed rounds per arm |
 | `--warmup` | 3 | untimed calls per arm before any timing |
 | `--inner` | 5 | back-to-back calls per timed sample, after one untimed call per arm per round |
@@ -447,7 +469,7 @@ arm is selected.
 | flag | default | meaning |
 | --- | --- | --- |
 | `--num-qubits`, `--patterns`, `--delta`, `--log2-sizes` | 60, `type1 type2`, 0.5, `17 21` | the fixture, as above |
-| `--arms` | `pairs fixed aligned device` | the library's `"pairs"`; the solver with the global-scale, exponent-aligned, or device-converting kernel |
+| `--arms` | `pairs fixed aligned device reuse` | the library's `"pairs"`; the solver with the global-scale, exponent-aligned, or device-converting kernel, the last with and without buffer reuse |
 | `--repeats` | 3 | timed solves per arm, alternating, after one untimed warm-up solve each |
 | `--oracle-log2` | 14 | largest size checked against `hproj` + `eigsh` |
 
