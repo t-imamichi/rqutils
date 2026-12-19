@@ -175,7 +175,7 @@ class FixedMatvec:
 
 ALIGNED_HEADER = """
 // p = f * v for 27+26-bit limbs, shifted right by sh with rounding, added with sign into a[0..2].
-// Each limb rounds at its own weight: exact only while the bits shifted out are zero (mlx-pairs.md §15).
+// Each limb rounds at its own weight: exact only while the bits shifted out are zero (mlx-pairs.md, section 15).
 inline void add_product(thread long* a, long fh, long fl, long vh, long vl, int sh, long sign) {
     if (sh > 110) return;  // below 2^-110 of the row's largest term
     long p[3] = {fh * vh, fh * vl + fl * vh, fl * vl};
