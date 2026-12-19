@@ -21,8 +21,8 @@ Arms (``--arms``):
 * ``mlxkd``  -- ``mlxk`` with rows ordered by degree, so a SIMD group's threads share a trip count;
 * ``mlxk64`` / ``mlxkd64`` -- ``mlxk`` / ``mlxkd`` in double-float (df64): each value an unevaluated sum
   of two ``float32`` words, TwoSum/TwoProd arithmetic with ``fma``, about 48 bits. Compiled with
-  ``#pragma METAL fp math_mode(safe)``, retried without it if that fails to compile; fast math may
-  reassociate TwoSum away, which reads as an ``err=`` near 1e-7 instead of 1e-14.
+  ``#pragma METAL fp math_mode(safe)`` and ``fp contract(off)``, dropping them one at a time if they fail
+  to compile; fast math may reassociate TwoSum away, which reads as an ``err=`` near 1e-7, not 1e-14.
 
 MLX arms run on ``--mlx-device`` (``gpu`` by default, unchunked: one scatter over every entry). Arms are
 interleaved per round, and each reports min/median ns/state and its max error relative to ``jax64``;
@@ -347,10 +347,11 @@ def mlx_row_arm(op, vec, by_degree, f32):
 
 
 def df64_kernel():
-    """The df64 row kernel, safe math mode first; ``None`` if neither form compiles."""
+    """The df64 row kernel's forms, strictest first: safe math allows contraction, hence ``contract(off)``."""
     names = ["vrh", "vrl", "vih", "vil", "d0rh", "d0rl", "d0ih", "d0il"]
     names += ["order", "start", "degree", "src", "frh", "frl", "fih", "fil"]
-    for pragma in ("#pragma METAL fp math_mode(safe)\n", ""):
+    safe, nofma = "#pragma METAL fp math_mode(safe)\n", "#pragma METAL fp contract(off)\n"
+    for pragma in (safe + nofma, safe, ""):
         kernel = mx.fast.metal_kernel(
             name="pairs_rows_df64",
             input_names=names,
@@ -358,7 +359,7 @@ def df64_kernel():
             source=DF64_SOURCE,
             header=pragma + DF64_HEADER,
         )
-        yield bool(pragma), kernel
+        yield pragma.count("pragma"), kernel
 
 
 def mlx_row64_arm(op, vec, by_degree):
@@ -387,9 +388,12 @@ def mlx_row64_arm(op, vec, by_degree):
             try:
                 mx.eval(call(kernel))
             except (RuntimeError, ValueError) as exc:
-                print(f"  df64 kernel, safe math {safe}: FAILED to compile: {exc}", flush=True)
+                print(f"  df64 kernel, {safe} pragmas: FAILED to compile: {exc}", flush=True)
                 continue
-            print(f"  df64 kernel compiled, safe math mode {safe}", flush=True)
+            print(
+                f"  df64 kernel compiled with {safe} of 2 pragmas (safe math, contract off)",
+                flush=True,
+            )
             KERNELS["df64"] = kernel
             break
         else:

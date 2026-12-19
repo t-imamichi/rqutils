@@ -82,11 +82,53 @@ what its transcription does. A real run's `err=` column checks all three.
 The df64 kernel's transcription runs in `np.float32` scalars, with `fma` computed exactly (an f32×f32
 product fits in float64): 6.5e-15 on `type1` `2^12` and 2.0e-14 on `type2`, against f32's 1.2e-7 and
 3.1e-7. So the algorithm reaches about 2^-48 as it should. What it cannot check is the Metal compiler:
-fast math may reassociate `(a + b) - a` to `b` and so collapse TwoSum to plain f32, so the script
-compiles with `#pragma METAL fp math_mode(safe)` first and retries without it if that fails to compile,
-saying which form it got. An `err=` near 1e-7 on a df64 arm is that collapse. A kernel that fails to compile
+fast math may reassociate `(a + b) - a` to `b` and so collapse TwoSum to plain f32. Safe math mode is
+reported to still allow FMA contraction (§3), so the script compiles with both
+`#pragma METAL fp math_mode(safe)` and `#pragma METAL fp contract(off)`, drops them one at a time if
+they fail to compile, and says which form it got. An `err=` near 1e-7 on a df64 arm is that collapse. A kernel that fails to compile
 prints `FAILED` with MLX's message, and the remaining arms still run. The stand-in's timings are numpy's
 and are not recorded.
+
+## 3. Prior work
+
+Searched 2026-12-19. The first two sources were read in full; the arXiv papers' pages refused the
+connection, so their claims below are from search snippets and abstracts and are unverified.
+
+- **MLX will not emulate float64 on the GPU.** Feature request
+  [ml-explore/mlx#1905](https://github.com/ml-explore/mlx/issues/1905) was closed as not planned on
+  2025-12-03. A maintainer's reason was that emulation "is going to be quite slow and there's a good chance
+  it will wipe out any speed improvements", and the suggested alternative was low precision on the GPU and
+  high precision on the CPU. The fork [MLXPorts/mlx-precise](https://github.com/MLXPorts/mlx-precise)
+  develops double-double float64 on Metal on a branch, with no published op coverage or numbers.
+- **Double-float on Apple GPUs is fragile under compiler optimization.** The
+  [fem-lab numerics note](https://github.com/andeplane/fem-lab/blob/main/docs/research/02-webgpu-wasm-numerics.md),
+  citing [luma.gl](https://luma.gl/docs/api-guide/shaders/gpu-floating-point-precision), says WGSL may
+  reassociate and contract, so luma.gl does its error-free transforms with integer operations on Apple
+  adapters. That is WGSL, not MSL with safe math. Its verdict is df64 for reductions, "not for the whole
+  SpMV/CG". An [Apple Developer Forums thread](https://developer.apple.com/forums/thread/844598) reports
+  that MSL's safe mode makes f32 `+ - * fma` correctly rounded but leaves contraction on, and that
+  denormal flushing is still allowed. VMAF's Metal build
+  ([meson.build](https://github.com/VMAFx/vmafx/blob/master/core/src/metal/meson.build)) uses
+  `-fno-fast-math -ffp-contract=off`. Flushing only affects low words below about 1e-38, which is
+  negligible normwise here.
+- **Emulation libraries for Metal** exist but are unfinished:
+  [philipturner/metal-float64](https://github.com/philipturner/metal-float64) (archived 2024-08, planning
+  stage) projects double-single at about 1/7–1/18 of f32 throughput, with no measurements.
+- **Ozaki-style emulation targets dense GEMM, and on this hardware specifically.**
+  [arXiv:2612.18788](https://arxiv.org/abs/2612.18788) runs Ozaki-II on M5 GPU Neural Accelerators
+  (INT8, 60.4 TOPS on an M5 Pro): DGEMM at 3.57 TFLOPS, 6.9× Accelerate. Nothing in `sqd` is a GEMM.
+  [arXiv:2606.06510](https://arxiv.org/pdf/2606.06510) and
+  [arXiv:2611.13332](https://arxiv.org/html/2611.13332) say SpMV and GEMV are conversion- or memory-bound
+  under such emulation and do not benefit.
+- **Ozaki for SpMV exists for accuracy, not speed.** Mukunoki, Ozaki, Ogita and Imamura's
+  [infinite-precision SpMV](https://link.springer.com/content/pdf/10.1007/978-3-031-30442-2_4) (CPU and
+  Ampere GPU) reports 10–25× overhead over FP64 for its inner product. This is the route-2 slicing scheme,
+  and it rules it out as a speed option.
+- **No source measured a double-float SpMV.** The closest is that memory-bound kernels hide arithmetic:
+  double-double CholQR on a recent NVIDIA GPU ran only 1.4× slower than standard
+  ([Yamazaki et al.](https://pure.manchester.ac.uk/ws/files/47811215/mixed_precision_cholesky_qr.pdf)).
+  A two-f32 value moves the same 8 bytes as an f64, so a df64 SpMV is bound by the same traffic as an f64
+  one. That is the case `mlxk64` tests.
 
 ## What it means
 
