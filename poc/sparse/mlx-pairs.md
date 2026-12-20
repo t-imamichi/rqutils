@@ -965,9 +965,23 @@ jaxlib's CSR kernel, not the generic fallback (checked on a small matrix, not on
 | `type2` | `bcsr` | 1.84 s | 5.48 s | 0.82 s | 4.31× / 3.17× |
 | `type2` | `coded` | 0.92 s | 4.45 s | 0.90 s | 5.30× / 4.11× |
 
-`bcsr` stores the `cpu` arm's operator, 44.5 / 217.1 B/state at `2^21` against `pairs`' 10.5 / 120.0 (§20, not
-remeasured here). Its build, the host-side layout and sort, is the slowest, which is most of the gap between its
-solve and end-to-end ratios on `type2`.
+**At `2^24`** (the same command, `--repeats 2`, median of 2, load average 4–8): eigenvalues within 7.1e-15 of
+`pairs`' and the same iterations, but `coded` on `type2` at 196 against 195 (§22's summation order). Output kept
+as `scratch-mlx-pairs/bcsr24.txt`.
+
+| fixture | arm | build | solve | check | solve / end to end vs `pairs` |
+| --- | --- | --- | --- | --- | --- |
+| `type1` | `pairs` | 5.04 s | 47.21 s | 4.51 s | — |
+| `type1` | `bcsr` | 5.78 s | 35.57 s | 4.06 s | 1.33× / 1.25× |
+| `type1` | `coded` | 4.51 s | 30.95 s | 4.12 s | 1.53× / 1.43× |
+| `type2` | `pairs` | 11.37 s | 285.38 s | 6.03 s | — |
+| `type2` | `bcsr` | 19.48 s | 57.59 s | 5.77 s | 4.96× / 3.66× |
+| `type2` | `coded` | 7.54 s | 45.45 s | 5.60 s | 6.28× / 5.17× |
+
+`bcsr` stores the `cpu` arm's operator, 44.5 / 217.1 B/state at `2^21` and 49.8 / 251.7 at `2^24` against
+`pairs`' 10.5 / 120.0 and 13.5 / 144.0 (§20, not remeasured here). Its build, the host-side layout and sort, is
+the slowest: 19.5 s against `pairs`' 11.4 s on `type2` `2^24`, most of the gap between its 4.96× solve and 3.66×
+end to end.
 
 **The library's own mesh path, on virtual CPU devices** (`--xla_force_host_platform_device_count`, a 1-D
 `Explicit` mesh, `sqd(matvec="pairs")` end to end, median of 3, `scratch` script `vmesh/run.py`, not committed):
@@ -1030,11 +1044,15 @@ about 12–15), so compare within a row:
 - **`coded` is 1.3–1.9× `lean` and 1.0–1.5× `cpu`**, reading 5 B per entry against `cpu`'s 20.
 - **`--cpu-prefetch`** (software prefetch of `x` that many entries ahead) gains about 17% on `type1` at either
   distance and is mixed on `type2`. Not settled under this load.
-- **Solves under the same load** swung up to 1.8× between runs (Open, item 8), so no solve ratio is quoted; the
-  closest, `type2` `2^21` at load average ~13, is `coded` 4.55 s against `pairs`' 25.71 s and `lean`'s 5.34 s.
+- **Solves under that load** swung up to 1.8× between runs, so none is quoted from them. Lighter-load runs
+  (§21's `bcsr` tables, load average 3–8) give `coded` 1.77× / 5.30× `pairs`' solve at `2^21` and 1.53× / 6.28×
+  at `2^24`, 1.57× / 4.11× and 1.43× / 5.17× end to end.
+- **At `2^24`** its matvec is 5.50 / 9.84 ms on `type1` and 22.24 / 40.98 on `type2` (widths 1 / 2), below
+  `cpu`'s 7.07 / 11.24 and 30.61 / 49.49 at 0.19× / 0.24× its operator memory (9.5 / 59.9 B/state). In its
+  `type2` solve the matvec is 15.1 s and the solver's own work 30.4 s; on `type1`, 3.3 and 27.6 s.
 
 **Builds.** Moving the layout and the zero filter into the C++ load cut `lean`'s `type2` `2^21` build from
-1.44–1.56 s to 0.90 s under load, against `pairs`' 1.37 s. Of that build, the library's pair search is about
+1.44–1.56 s to 0.90 s under load, against `pairs`' 1.37 s; at `2^24` `coded`'s is 7.5 s against 11.4 s. Of that build, the library's pair search is about
 0.56 s and the C++ load 0.11 s.
 
 **Tried and dropped**, each measured in a fresh process, scripts in the uncommitted `scratch` directory:
@@ -1067,9 +1085,9 @@ remains (§19).
 **The GPU is not needed for that.** The same row layout as a native CPU `jax.ffi` call solves 1.4–1.6× `pairs`
 on `type1` and 5.2–6.2× on `type2` (§20), matching the Metal handler. Recomputing each factor from the state
 bits (`lean`), or indexing a table of the few distinct factors (`coded`), brings the operator below `pairs`'
-own memory, 0.70–0.77× on `type1` and 0.42–0.43× on `type2`, at 1.4× and 4.3–4.6× its solve (§22, §23).
-Native JAX gets part of the way: `BCSR`, the same kernel single-threaded, solves 1.32× / 4.31× `pairs` (1.21× /
-3.17× end to end) at 2–4× its operator memory, and six
+own memory, 0.70–0.77× on `type1` and 0.42–0.43× on `type2`, at 1.4–1.8× and 4.3–6.3× its solve (§22, §23; `coded` 1.43× / 5.17× end to end at `2^24`).
+Native JAX gets part of the way: `BCSR`, the same kernel single-threaded, solves 1.32–1.33× / 4.31–4.96× `pairs`
+(1.21–1.25× / 3.17–3.66× end to end, `2^21`–`2^24`) at 2–4× its operator memory, and six
 virtual CPU devices give `"pairs"` 1.86× on `type2` and lose on `type1` (§21). f32 would be faster still, but it gives a 1e-7 matvec, which the repo has
 closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 
@@ -1100,8 +1118,8 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 6. **`body()`'s single-column matvec** is padded to two columns in `fixed`/`aligned`, wasting a quarter
    of the kernel's work (§8). `device` runs it at width 1.
 7. The scatter, ELL and degree-ordered arms were not rerun under the new loop.
-8. **The CPU arms' solves on a quiet machine** (§23): `coded` at `2^24`, and `pairs` / `lean` / `coded` solves
-   at `2^21` and `2^24` interleaved. §23's solves and matvecs ran under load from other work.
+8. **The CPU arms' solves on a quiet machine** (§23): `pairs` / `lean` / `coded` / `bcsr` interleaved at `2^21`
+   and `2^24`, with more than 2 repeats. §21's and §23's runs had load averages of 3–15.
 9. **The CPU handler's knobs**: thread count (6 performance cores against all 18), rows per block (fixed 4096)
    and a default prefetch distance (§23), each a sweep on a quiet machine.
 10. **The build at `2^24`**: split into the pair search, the diagonal and the load before writing a C++ search.

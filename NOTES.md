@@ -2436,7 +2436,7 @@ imaginary parts on CUDA only: GH200 2.5–17.9× per iteration, no temp cost, ev
 M5 Max: `ground_locg` unchanged, its matvec an exponent-aligned integer Metal kernel (float64-class, checks pass):
 `type2` `2^21`–`2^24` solve 4.0–5.5×, end to end 2.9–3.6×; `type1` 1.56× solve at `2^24` as a `jax.ffi` call. The
 same row layout as a native CPU `jax.ffi` call matches it with no GPU (1.4–1.6× / 5.2–6.2× solve); recomputed or
-table-coded factors cut the operator to 0.42–0.77× `pairs`' at 1.4× / 4.3–4.6×. `poc/sparse/mlx-pairs.md` §9–§23
+table-coded factors cut the operator to 0.42–0.77× `pairs`' at 1.4–1.8× / 4.3–6.3×. `poc/sparse/mlx-pairs.md` §9–§23
 
 ## Warm starts, collectives and the eigenpair check (2026-09)
 

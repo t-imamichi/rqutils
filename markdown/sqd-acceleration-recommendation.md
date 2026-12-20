@@ -16,8 +16,8 @@ measurement to make first.
 
 | rank | change | platform | gain | memory | new code | status |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | row-layout `"coded"` matvec, CPU `jax.ffi` | macOS, Linux CPU | solve 1.4× `type1`, 4.3–4.6× `type2` (as `lean`) | operator 0.70–0.77× / 0.42–0.43× `pairs`' | ~740 lines C++ + Python in the proof of concept, plus packaging | *measured* in `poc/` |
-| 2 | `"csr"` revived on `jax.experimental.sparse.BCSR` | macOS, Linux CPU | solve 1.32× / 4.31×, end to end 1.21× / 3.17× | 2–4× `pairs`' | ~30 lines, pure JAX | *measured* at `2^21` |
+| 1 | row-layout `"coded"` matvec, CPU `jax.ffi` | macOS, Linux CPU | solve 1.53× / 6.28×, end to end 1.43× / 5.17× at `2^24` | operator 0.70–0.77× / 0.42–0.43× `pairs`' | ~740 lines C++ + Python in the proof of concept, plus packaging | *measured* in `poc/` |
+| 2 | `"csr"` revived on `jax.experimental.sparse.BCSR` | macOS, Linux CPU | solve 1.33× / 4.96×, end to end 1.25× / 3.66× at `2^24` | 2–4× `pairs`' | ~30 lines, pure JAX | *measured* at `2^21`, `2^24` |
 | 3 | 6 virtual CPU devices, existing mesh path | macOS | end to end 0.84× `type1`, 1.86× `type2` | unmeasured | none (a documentation note) | *measured* at `2^17`, `2^21` |
 | 4 | cuSPARSE `BCSR` A/B against tuned `"pairs"` | NVIDIA | expected about a tie | ~2× `pairs`' | a flag and the rank-2 code | *unmeasured* |
 | 5 | `"coded"` as a Pallas kernel | NVIDIA | unknown; memory is the prize | ~0.4–0.8× `pairs`' (*estimated*) | a Pallas kernel, shared layout builder | *unmeasured* |
@@ -58,6 +58,7 @@ everything below.
 | operator memory vs `pairs` (`2^21`, `2^24`) | 0.77×, 0.70× | 0.43×, 0.42× |
 | `lean` solve vs `pairs` (`2^21` quiet; `2^24`) | 1.48×; 1.39× | 4.28×; 4.61× (loaded) |
 | `coded` matvec vs `lean`, `2^21` (loaded) | 1.3–1.9× | 1.3–1.9× |
+| `coded` solve / end to end vs `pairs`, `2^24` (load 4–8) | 1.53× / 1.43× | 6.28× / 5.17× |
 | accuracy | 5 ulp of scipy, eigenvalues within 7e-15 | 7 ulp, within 7e-15 |
 
 **How it would fit the library**:
@@ -94,12 +95,13 @@ This is the decision that shapes the rest (§6).
   bit-identical to the native layout's.
 - **Gain** (*measured*, §21): the matvec is 1.4–2.1× `pairs` on `type1` and 6.8–9.9× on `type2`. It is
   single-threaded, so the native kernel is 1.4–3.3× faster.
-- **Solve gain** (*measured*, §21, `2^21`, light load): 1.32× on `type1` and 4.31× on `type2`; end to end 1.21×
-  and 3.17×, its host-side layout build the slowest of the arms. `coded` was 1.77× / 5.30× in the same run.
+- **Solve gain** (*measured*, §21, light load): 1.32× / 4.31× at `2^21` and 1.33× / 4.96× at `2^24` on
+  `type1` / `type2`; end to end 1.21× / 3.17× and 1.25× / 3.66×. Its host-side layout build is the slowest of
+  the arms, 19.5 s against `pairs`' 11.4 s on `type2` `2^24`. `coded` was 1.53× / 6.28× in the same run.
 - **Cost**: it stores a complex factor per entry in both directions, 2–4× `pairs`' operator memory, plus a
   host-side sort.
-- **Recommendation**: enable it only where pairs per state are high: on `type1` its 2–4× memory buys 1.2× end
-  to end, on `type2` about 3×. Measure `2^24` first.
+- **Recommendation**: enable it only where pairs per state are high: on `type1` its 2–4× memory buys 1.2–1.25×
+  end to end, on `type2` 3.2–3.7×.
 
 **Ruled out, read from jax 0.12.1's source:**
 
