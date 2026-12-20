@@ -1022,6 +1022,26 @@ gathers each group per matvec; `BCSR` holds only the entries inside the subspace
 library docs put `"pairs"` at 3.1–4.0× `"tables"` on one CPU (`poc/sparse/gpu.md` §9, other fixtures), which with
 `bcsr`'s 1.21–1.32× here predicts 4–5×, not 11–13×; no `"pairs"` arm ran alongside to settle which holds.
 
+**Three ways to speed `BCSR` up natively, all lost** (`scratch-mlx-pairs/bcsrplus/mv.py`, not committed; matvec
+only, complex vectors, best of 15 ms, `2^21`, load average 2.5–6.4). Every variant's output is bit-identical to
+the base call.
+
+| fixture, width | base | diagonal outside | 12 / 18 row blocks | mesh, 4 / 8 / 16 devices | mesh, vector replicated, 4 / 8 |
+| --- | --- | --- | --- | --- | --- |
+| `type1`, 1 | **2.65** | 3.42 | 6.36 / 5.77 | 3.21 / 3.00 / 3.51 | 1.79 / 1.57 |
+| `type1`, 2 | **4.76** | 5.06 | 9.02 / 8.73 | 6.65 / 8.19 / 13.81 | 3.97 / 5.53 |
+| `type2`, 1 | **4.47** | 5.10 | 4.78 / 4.88 | 5.11 / 5.53 / 6.76 | 4.69 / 4.43 |
+| `type2`, 2 | **8.34** | 8.89 | 8.72 / 8.62 | 10.97 / 12.56 / 17.89 | 8.74 / 10.17 |
+
+- **The diagonal outside the matrix** (`A @ v + d0 * v`) costs 6–29% of the matvec for 20 B/state: `type1`'s
+  operator would fall from 56.5 to 36.5 B/state, about a tenth of its solve's memory, and `type2`'s by 9%.
+- **Row blocks** (contiguous ranges balanced by entries, one `BCSR` each, concatenated): XLA's CPU runtime runs
+  the separate CSR calls in turn, so only the concatenation is added.
+- **Rows over virtual devices** (`shard_map`, one all-gather of the vector per matvec): the gather costs more
+  than the split saves, more so with more devices. With the vector replicated beforehand (the last column,
+  work only) `type1` reaches 1.5–1.7× at width 1 and `type2` nothing. The `cpu` arm's thread pool gets 1.6–1.9×
+  on the same matrices (the first table), so native JAX does not recover it.
+
 **The library's own mesh path, on virtual CPU devices** (`--xla_force_host_platform_device_count`, a 1-D
 `Explicit` mesh, `sqd(matvec="pairs")` end to end, median of 3, `scratch` script `vmesh/run.py`, not committed):
 
