@@ -1042,6 +1042,37 @@ the base call.
   work only) `type1` reaches 1.5–1.7× at width 1 and `type2` nothing. The `cpu` arm's thread pool gets 1.6–1.9×
   on the same matrices (the first table), so native JAX does not recover it.
 
+**`BCSR`'s build, profiled and rebuilt** (`scratch-mlx-pairs/bcsrbuild/prof.py` and `direct.py`, not
+committed; median of 3 at `2^21` and of 2 at `2^24`, load average 2–6.5). The current build runs the library's
+`_sparse_operator` and then `mlx_fixed.row_layout`. A direct one computes each factor once, drops zeros on the
+host, and places entries group by group with a running counter per row, sort-free because a state is in at
+most one pair per X group: the library's old `_sort_by_target`. A third arm replaces that placement with a
+stable device sort of every directed entry by row. All three store the same entries in every row; the matvecs
+differ by up to 2.1e-14 on values of order 30, from the summation order within a row.
+
+| build | `type1` `2^21` | `type2` `2^21` | `type1` `2^24` | `type2` `2^24` |
+| --- | --- | --- | --- | --- |
+| current | 0.619 s | 1.770 s | 5.460 s | 19.47 s |
+| direct, group by group | 0.579 s (1.07×) | 1.081 s (1.64×) | 5.036 s (1.08×) | 11.12 s (1.75×) |
+| direct, device sort by row | 0.642 s (0.96×) | 1.525 s (1.16×) | 5.793 s (0.94×) | 16.05 s (1.21×) |
+| `pairs`' own build, for reference | 0.54 s | 1.20 s | 4.7 s | 10.9–11.8 s |
+
+- **The current build's extra over `pairs`' is the column sort**: `np.argsort` of `j`, 0.43 s of `type2`'s 0.61 s
+  extra at `2^21` and 4.5 s at `2^24`. A packed `uint64` key `(j, index)` sorts it at 0.54–0.61× the time; the
+  direct build drops the sort.
+- **Group-by-group placement beats the device sort here**, 3.2 s against 7.8 s on `type2` `2^24`, two directions
+  at `2^21`–`2^24` on an M5 Max. `poc/sparse/pairs-sort.md` measured the opposite for `pairs`' one direction on
+  an M1 and a GH200 host at `2^19`–`2^22`.
+- **`type1` barely moves**: the shared state uniquification and pair search (2.8 s at `2^24`) and the
+  diagonal, the identity group's 59 Z terms per state (1.1 s), are most of its build.
+- **`_sparse_operator` at `2^24`** (`type1` / `type2`): diagonal 1.12 / 1.09 s, zero filter (a first factor
+  pass) 0.44 / 0.98 s, flatten and device sort by `i` 0.27 / 3.30 s, the second factor pass 0.06 / 0.58 s,
+  compaction 0.03 / 0.29 s. Computing the factors once would save `pairs` 3–9% of its build, about 0.2% end to
+  end; its device sort is the larger target, unmeasured against a one-direction group-by-group placement.
+
+With the direct build, `bcsr`'s `type2` `2^24` end to end would be about 4.06× `pairs`' and `type1`'s 1.27×,
+against 3.66× and 1.25× (estimated: this build time with the earlier `2^24` table's solve and check).
+
 **The library's own mesh path, on virtual CPU devices** (`--xla_force_host_platform_device_count`, a 1-D
 `Explicit` mesh, `sqd(matvec="pairs")` end to end, median of 3, `scratch` script `vmesh/run.py`, not committed):
 
@@ -1184,6 +1215,8 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
    and a default prefetch distance (§23), each a sweep on a quiet machine.
 10. **The build at `2^24`**: split into the pair search, the diagonal and the load before writing a C++ search.
     At `2^21` the search is about 60% of `lean`'s build (§23).
+    `bcsr`'s is split (§21): with its direct build, the search and the diagonal are most of what is left. Whether
+    group-by-group placement also beats `pairs`' device sort by `i` (3.3 s of `type2` `2^24`) is unmeasured.
 11. **`BCSR` through cuSPARSE on a GPU** (§21), unmeasured, and the virtual-mesh switch point across more
     Hamiltonians than these two.
 
