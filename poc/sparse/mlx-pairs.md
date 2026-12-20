@@ -1004,6 +1004,24 @@ operator includes the 16 B/state diagonal each arm keeps; `coded`'s includes wha
 - **`bcsr`'s `type2` peak is its build**: 4,868 MiB before the solve began, from the host layout's full-size
   copies. The other arms' solves raised their peaks by 290–322 MiB, about XLA's temporaries.
 
+**Against the library's `"tables"`**, the other kernel storing its factors (`scratch-mlx-pairs/tables/tvb.py`,
+not committed; one fresh process per arm, warm, median of 3, `2^21`, load average 4–6). `"tables"` builds its
+tables inside `run_sqd`'s jitted solve, so its build is in the solve column. The eigenvalues are identical to 12
+digits, and the iteration counts are the same (120 / 147).
+
+| fixture | arm | build + solve | XLA arguments + temporaries | peak RSS |
+| --- | --- | --- | --- | --- |
+| `type1` | `"tables"` | 41.60 s | 16 + 1,890 = 1,906 MiB (945 B/state of temporaries) | 4,754 MiB |
+| `type1` | `bcsr` | 0.63 + 3.03 = 3.65 s (11.4×) | 129 + 288 = 417 MiB (0.22×) | 3,718 MiB |
+| `type2` | `"tables"` | 91.55 s | 16 + 3,234 = 3,250 MiB (1,617 B/state) | 6,100 MiB |
+| `type2` | `bcsr` | 1.84 + 5.36 = 7.20 s (12.7×) | 474 + 288 = 762 MiB (0.23×) | 4,943 MiB |
+
+`"tables"` holds an index and a factor for every X group and state, misses included (`J` = 62 / 120 here), and
+gathers each group per matvec; `BCSR` holds only the entries inside the subspace. It is a compressed
+`"tables"`, and `"indices"` and `"onthefly"` cannot use it, since jaxlib's kernel reads stored entries. The
+library docs put `"pairs"` at 3.1–4.0× `"tables"` on one CPU (`poc/sparse/gpu.md` §9, other fixtures), which with
+`bcsr`'s 1.21–1.32× here predicts 4–5×, not 11–13×; no `"pairs"` arm ran alongside to settle which holds.
+
 **The library's own mesh path, on virtual CPU devices** (`--xla_force_host_platform_device_count`, a 1-D
 `Explicit` mesh, `sqd(matvec="pairs")` end to end, median of 3, `scratch` script `vmesh/run.py`, not committed):
 
@@ -1109,7 +1127,7 @@ bits (`lean`), or indexing a table of the few distinct factors (`coded`), brings
 own memory, 0.70–0.77× on `type1` and 0.42–0.43× on `type2`, at 1.4–1.8× and 4.3–6.3× its solve (§22, §23; `coded` 1.43× / 5.17× end to end at `2^24`).
 Native JAX gets part of the way: `BCSR`, the same kernel single-threaded, solves 1.32–1.33× / 4.31–4.96× `pairs`
 (1.21–1.25× / 3.17–3.66× end to end, `2^21`–`2^24`) at 1.7–2.1× its operator memory, 16–32% more for the
-whole solve at `2^21`, and six
+whole solve at `2^21`, and 11–13× the library's `"tables"` at under a quarter of its memory; six
 virtual CPU devices give `"pairs"` 1.86× on `type2` and lose on `type1` (§21). f32 would be faster still, but it gives a 1e-7 matvec, which the repo has
 closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 
