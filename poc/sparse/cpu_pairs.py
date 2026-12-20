@@ -23,7 +23,7 @@ import mlx_fixed
 import numpy as np
 from ffi_build import build
 
-from rqutils.sqd._sparse import _chunk, _flat_pairs, _nonzero_pairs
+from rqutils.sqd._sparse import _flat_pairs
 
 SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cpu_ffi", "cpu_pairs.cc")
 #: No FMA contraction, so the real variant equals the complex one's real part bit for bit.
@@ -44,6 +44,7 @@ LIB.CpuPairsLeanLoad.argtypes = [_I64] * 4 + [
     _U8,
     _F64,
     _F64,
+    _U8,
     _I64,
 ]
 LIB.CpuPairsLeanCode.restype = _I64
@@ -145,10 +146,7 @@ class LeanOperator(Operator):
         self.n, nbytes = states.shape
         z, c = np.asarray(hamiltonian.z), np.asarray(hamiltonian.c)
         groups = z.shape[0]
-        first = int(hamiltonian.identity_first)
-        kmax = max((int(np.count_nonzero(c[g])) for g in range(first, groups)), default=1)
-        nonzero = _nonzero_pairs(pairs, jnp.asarray(z), jnp.asarray(c), states_u, kmax, _chunk())
-        i, j, g, _ = _flat_pairs(nonzero, nonzero.keys(), _int32s)
+        i, j, g, _ = _flat_pairs(pairs, pairs.keys(), _int32s)  # the load drops the zero factors
         wide = 1 if groups <= 256 else 2
         g = g.astype(np.uint8 if wide == 1 else np.uint16)
         terms = [np.flatnonzero(c[k]) for k in range(groups)]
@@ -162,11 +160,12 @@ class LeanOperator(Operator):
         )
         status = LIB.CpuPairsLeanLoad(
             self.n, len(i), groups, nbytes, _ptr(i, _I32), _ptr(j, _I32), g.ctypes.data, wide,
-            _ptr(koff, _I32), _ptr(zt, _U8), _ptr(cr, _F64), _ptr(ci, _F64), threads,
+            _ptr(koff, _I32), _ptr(zt, _U8), _ptr(cr, _F64), _ptr(ci, _F64), _ptr(states, _U8), threads,
         )  # fmt: skip
-        if status != 0:
+        if status < 0:
             raise RuntimeError(f"CpuPairsLeanLoad returned {status}")
-        entries = 2 * len(i)
+        self.pairs = int(status)  # kept: the nonzero factors
+        entries = 2 * self.pairs
         index_bytes = wide
         self.codes = 0
         if codes:

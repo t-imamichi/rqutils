@@ -237,74 +237,6 @@ static Lean lean;
 
 static inline int lean_index(int64_t e) { return lean.idx8.empty() ? lean.idx16[e] : lean.idx8[e]; }
 
-// Lays out `pairs` transitions (i, j, group; group uint8 when wide == 1, else uint16) by row: each row's pairs
-// as i in pair order, then as j, so (source, group) per entry. Also copies koff (groups + 1), the Z masks z
-// (terms x bytes, uint8) and the coefficients cr, ci (terms). Clears the stats and any codes.
-extern "C" int64_t CpuPairsLeanLoad(int64_t n, int64_t pairs, int64_t groups, int64_t bytes, const int32_t* i,
-                                    const int32_t* j, const void* group, int64_t wide, const int32_t* koff,
-                                    const uint8_t* z, const double* cr, const double* ci, int64_t threads) {
-  std::lock_guard<std::mutex> lock(op_mutex);
-  if (n <= 0 || n > INT32_MAX || pairs < 0 || 2 * pairs > INT32_MAX || groups <= 0 || groups > 65536 ||
-      bytes <= 0 || bytes > 64 || (wide != 1 && wide != 2) || (wide == 1 && groups > 256)) {
-    return -1;
-  }
-  lean.n = static_cast<int32_t>(n);
-  lean.bytes = static_cast<int32_t>(bytes);
-  lean.words = static_cast<int>((bytes + 7) / 8);
-  lean.coded = false;
-  lean.tr.clear();
-  lean.ti.clear();
-  lean.start.assign(n + 1, 0);
-  for (int64_t p = 0; p < pairs; ++p) {
-    ++lean.start[i[p] + 1];
-    ++lean.start[j[p] + 1];
-  }
-  for (int64_t t = 0; t < n; ++t) lean.start[t + 1] += lean.start[t];
-  const int64_t entries = 2 * pairs;
-  lean.src.resize(entries);
-  lean.idx8.clear();
-  lean.idx16.clear();
-  if (wide == 1) {
-    lean.idx8.resize(entries);
-  } else {
-    lean.idx16.resize(entries);
-  }
-  std::vector<int32_t> cursor(lean.start.begin(), lean.start.end() - 1);
-  auto place = [&](const int32_t* row, const int32_t* other) {
-    for (int64_t p = 0; p < pairs; ++p) {
-      int32_t e = cursor[row[p]]++;
-      lean.src[e] = other[p];
-      if (wide == 1) {
-        lean.idx8[e] = static_cast<const uint8_t*>(group)[p];
-      } else {
-        lean.idx16[e] = static_cast<const uint16_t*>(group)[p];
-      }
-    }
-  };
-  place(i, j);
-  place(j, i);
-  lean.koff.assign(koff, koff + groups + 1);
-  int64_t terms = koff[groups];
-  lean.z.assign(static_cast<size_t>(terms) * lean.words, 0);
-  for (int64_t k = 0; k < terms; ++k) std::memcpy(&lean.z[k * lean.words], z + k * bytes, bytes);
-  lean.cr.assign(cr, cr + terms);
-  lean.ci.assign(ci, ci + terms);
-  ensure_pool(threads);
-  std::fill(lean.stats, lean.stats + kStats, 0.0);
-  lean.stats[kThreads] = pool->size();
-  return 0;
-}
-
-extern "C" void CpuPairsLeanStats(double* out) {
-  std::lock_guard<std::mutex> lock(op_mutex);
-  std::copy(lean.stats, lean.stats + kStats, out);
-}
-
-extern "C" void CpuPairsLeanPrefetch(int64_t distance) {
-  std::lock_guard<std::mutex> lock(op_mutex);
-  lean.prefetch = static_cast<int>(std::max<int64_t>(distance, 0));
-}
-
 // H[t, s] for the entry of group g in row t: sum_k c_k (1 - 2 parity(state_t & z_k)), as _entry_factors.
 template <bool Complex>
 static inline void lean_factor(const uint64_t* state, int g, double& fr, double& fi) {
@@ -323,6 +255,93 @@ static inline void lean_factor(const uint64_t* state, int g, double& fr, double&
 static inline void load_state(const uint8_t* states, int64_t t, uint64_t* state) {
   std::memset(state, 0, 8 * sizeof(uint64_t));
   std::memcpy(state, states + static_cast<size_t>(t) * lean.bytes, lean.bytes);
+}
+
+// Lays out `pairs` transitions (i, j, group; group uint8 when wide == 1, else uint16) by row, dropping those whose
+// factor at i, from the packed states (n, bytes), is exactly zero: each row's pairs as i in pair order, then as
+// j, so (source, group) per entry. Also copies koff (groups + 1), the Z masks z (terms x bytes, uint8) and the
+// coefficients cr, ci (terms). Clears the stats and any codes. Returns the pairs kept, or -1 on bad arguments.
+extern "C" int64_t CpuPairsLeanLoad(int64_t n, int64_t pairs, int64_t groups, int64_t bytes, const int32_t* i,
+                                    const int32_t* j, const void* group, int64_t wide, const int32_t* koff,
+                                    const uint8_t* z, const double* cr, const double* ci, const uint8_t* states,
+                                    int64_t threads) {
+  std::lock_guard<std::mutex> lock(op_mutex);
+  if (n <= 0 || n > INT32_MAX || pairs < 0 || 2 * pairs > INT32_MAX || groups <= 0 || groups > 65536 ||
+      bytes <= 0 || bytes > 64 || (wide != 1 && wide != 2) || (wide == 1 && groups > 256)) {
+    return -1;
+  }
+  lean.n = static_cast<int32_t>(n);
+  lean.bytes = static_cast<int32_t>(bytes);
+  lean.words = static_cast<int>((bytes + 7) / 8);
+  lean.coded = false;
+  lean.tr.clear();
+  lean.ti.clear();
+  lean.koff.assign(koff, koff + groups + 1);
+  int64_t terms = koff[groups];
+  lean.z.assign(static_cast<size_t>(terms) * lean.words, 0);
+  for (int64_t k = 0; k < terms; ++k) std::memcpy(&lean.z[k * lean.words], z + k * bytes, bytes);
+  lean.cr.assign(cr, cr + terms);
+  lean.ci.assign(ci, ci + terms);
+  ensure_pool(threads);
+  auto group_of = [&](int64_t p) -> int {
+    return wide == 1 ? static_cast<const uint8_t*>(group)[p] : static_cast<const uint16_t*>(group)[p];
+  };
+  std::vector<uint8_t> keep(pairs);
+  for_blocks(pairs, [&](int64_t begin, int64_t end) {
+    uint64_t state[8];
+    for (int64_t p = begin; p < end; ++p) {
+      double fr, fi;
+      load_state(states, i[p], state);
+      lean_factor<true>(state, group_of(p), fr, fi);
+      keep[p] = fr != 0.0 || fi != 0.0;
+    }
+  });
+  lean.start.assign(n + 1, 0);
+  int64_t kept = 0;
+  for (int64_t p = 0; p < pairs; ++p) {
+    if (!keep[p]) continue;
+    ++kept;
+    ++lean.start[i[p] + 1];
+    ++lean.start[j[p] + 1];
+  }
+  for (int64_t t = 0; t < n; ++t) lean.start[t + 1] += lean.start[t];
+  const int64_t entries = 2 * kept;
+  lean.src.resize(entries);
+  lean.idx8.clear();
+  lean.idx16.clear();
+  if (wide == 1) {
+    lean.idx8.resize(entries);
+  } else {
+    lean.idx16.resize(entries);
+  }
+  std::vector<int32_t> cursor(lean.start.begin(), lean.start.end() - 1);
+  auto place = [&](const int32_t* row, const int32_t* other) {
+    for (int64_t p = 0; p < pairs; ++p) {
+      if (!keep[p]) continue;
+      int32_t e = cursor[row[p]]++;
+      lean.src[e] = other[p];
+      if (wide == 1) {
+        lean.idx8[e] = static_cast<uint8_t>(group_of(p));
+      } else {
+        lean.idx16[e] = static_cast<uint16_t>(group_of(p));
+      }
+    }
+  };
+  place(i, j);
+  place(j, i);
+  std::fill(lean.stats, lean.stats + kStats, 0.0);
+  lean.stats[kThreads] = pool->size();
+  return kept;
+}
+
+extern "C" void CpuPairsLeanStats(double* out) {
+  std::lock_guard<std::mutex> lock(op_mutex);
+  std::copy(lean.stats, lean.stats + kStats, out);
+}
+
+extern "C" void CpuPairsLeanPrefetch(int64_t distance) {
+  std::lock_guard<std::mutex> lock(op_mutex);
+  lean.prefetch = static_cast<int>(std::max<int64_t>(distance, 0));
 }
 
 struct FactorKey {
