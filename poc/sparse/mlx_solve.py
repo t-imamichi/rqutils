@@ -24,7 +24,9 @@ Arms (``--arms``), one solve each per repeat, alternating:
   and reading the diagonal and the states from the solve (``cpu_pairs.LeanOperator``). Built without
   ``_sparse_operator``: the search, the zero filter and the layout;
 * ``coded``   -- ``lean`` with each entry's group replaced by a 1 B index into the distinct factors, so its
-  matvec reads no states (``LeanOperator(codes=True)``). ``--cpu-prefetch`` applies to both.
+  matvec reads no states (``LeanOperator(codes=True)``). ``--cpu-prefetch`` applies to both;
+* ``bcsr``    -- the row layout as a ``jax.experimental.sparse.BCSR`` matrix: native JAX, no FFI, jaxlib's
+  CSR kernel on the CPU.
 
 Before timing, each FFI arm is checked on the fixture's operator against a scipy matvec, in ulps of each row's
 ``sum |term|``, for real and complex vectors of widths 1-3; its real variant against its complex one's real
@@ -61,6 +63,7 @@ jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 import numpy as np
 import scipy.sparse
+from jax.experimental import sparse as jsparse
 from scipy.sparse.linalg import eigsh
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # poc/
@@ -85,7 +88,7 @@ parser.add_argument("--num-qubits", type=int, default=60)
 parser.add_argument("--patterns", nargs="+", default=["type1", "type2"])
 parser.add_argument("--delta", type=float, default=0.5)
 parser.add_argument("--log2-sizes", type=int, nargs="+", default=[17, 21])
-ARMS = ["pairs", "fixed", "aligned", "device", "reuse", "ffi", "cpu", "lean", "coded"]
+ARMS = ["pairs", "fixed", "aligned", "device", "reuse", "ffi", "cpu", "lean", "coded", "bcsr"]
 parser.add_argument("--arms", nargs="+", default=ARMS, choices=ARMS)
 parser.add_argument(
     "--repeats", type=int, default=3, help="timed solves per arm, after one warm-up"
@@ -105,7 +108,7 @@ parser.add_argument(
 options = parser.parse_args()
 
 LEAN = {"lean", "coded"}
-MLX_ARMS = set(options.arms) - {"pairs", "ffi", "cpu"} - LEAN
+MLX_ARMS = set(options.arms) - {"pairs", "ffi", "cpu", "bcsr"} - LEAN
 mlx_fixed = importlib.import_module("mlx_fixed")  # poc/sparse/, the script's directory
 if mlx_fixed.mx is not None:
     mlx_fixed.mx.set_default_device(mlx_fixed.mx.gpu)
@@ -164,12 +167,12 @@ def make_run(apply, with_states=False):
     """``_run_sparse`` single-device, jitted, with ``apply`` as the operator."""
 
     @jax.jit(static_argnames=["maxiter", "prefilter"])
-    def run(hamiltonian, states_u, d0, maxiter, atol, rtol, prefilter):
+    def run(hamiltonian, states_u, d0, *more, maxiter, atol, rtol, prefilter):
         return _solve(
             hamiltonian,
             states_u,
             apply,
-            (d0, states_u) if with_states else (d0,),
+            (d0, states_u) if with_states else (d0, *more),
             lambda: d0,
             None,
             None,
@@ -185,7 +188,22 @@ def make_run(apply, with_states=False):
     return run
 
 
-RUN = {"callback": make_run(apply_callback)}
+def apply_bcsr(vec, d0, data, indices, indptr):
+    """``_solve``'s ``apply`` for the ``bcsr`` arm: the row layout's arrays ride in ``args``."""
+    del d0
+    n = indptr.shape[0] - 1
+    mat = jsparse.BCSR((data, indices, indptr), shape=(n, n))
+    return (mat @ vec.T).T  # BCSR multiplies (N,) or (N, k)
+
+
+def bcsr_arrays(op):
+    """``(data, indices, indptr)`` of ``mlx_fixed.row_layout``, entries and diagonal, for ``BCSR``."""
+    start, degree, src, f = mlx_fixed.row_layout(*op)
+    indptr = np.append(start, start[-1] + degree[-1]).astype(np.int32)
+    return jnp.asarray(f), jnp.asarray(src), jnp.asarray(indptr)
+
+
+RUN = {"callback": make_run(apply_callback), "bcsr": make_run(apply_bcsr)}
 RUN.update({arm: make_run(apply_for(arm), with_states=arm in LEAN) for arm in FFI})
 
 
@@ -369,6 +387,9 @@ def staged(ham, states, arm):
         HOST[:] = [load(arm, None, ham, states_u, pairs)]
     elif arm == "pairs":
         operator = jax.block_until_ready(_sparse_operator(ham, states_u, pairs))
+    elif arm == "bcsr":
+        op = entries(jax.block_until_ready(_sparse_operator(ham, states_u, pairs)))
+        operator = jax.block_until_ready((jnp.asarray(op[0]), *bcsr_arrays(op)))
     elif arm in FFI:
         op = entries(jax.block_until_ready(_sparse_operator(ham, states_u, pairs)))
         HOST[:] = [load(arm, op)]
@@ -380,7 +401,9 @@ def staged(ham, states, arm):
         HOST[:] = [getattr(mlx_fixed, kind)(op, **kwargs)]
         operator = (jnp.asarray(op[0]),)
     t1 = time.perf_counter()
-    if arm != "pairs":
+    if arm == "bcsr":
+        result = RUN[arm](ham, states_u, *operator, **TOLS)
+    elif arm != "pairs":
         result = RUN[arm if arm in FFI else "callback"](ham, states_u, operator[0], **TOLS)
     else:
         result = _run_sparse(ham, states_u, operator, size, True, **TOLS)
@@ -397,7 +420,7 @@ def staged(ham, states, arm):
         eigval = f"{type(exc).__name__}: {str(exc).split('.')[0]}"
     t3 = time.perf_counter()
     stages: dict[str, Any] = {"build": t1 - t0, "solve": t2 - t1, "check": t3 - t2}
-    if arm != "pairs":
+    if HOST:
         seconds = HOST[0].seconds
         stages |= seconds
         stages["rest"] = stages["solve"] - sum(seconds.values())
@@ -450,7 +473,7 @@ def measure(pattern, log2):
         if base is not None and arm != "pairs":
             line += f"  solve vs pairs {base / med['solve']:.2f}x"
         print(line, flush=True)
-        if arm != "pairs":
+        if "columns" in med:
             per = med["columns"] / max(iters)
             print(
                 "        solve = "

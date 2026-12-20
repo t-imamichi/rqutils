@@ -951,6 +951,24 @@ run):
   `cuda` and `rocm`. Pallas has no compiled CPU backend, only `interpret=True`. On NVIDIA, `BCSR` lowers to
   cuSPARSE only with `jax_bcoo_cusparse_lowering` set, default `False`, and int32 indices; unmeasured there.
 
+**`BCSR` in a whole solve** (`mlx_solve.py --arms pairs bcsr coded --cpu-prefetch 16`, `2^21`, median of 3,
+load average 3–5, so `pairs` ran 13–25% slower than on §20's quiet run): the same eigenvalues within 3.6e-15 and
+the same 120 / 147 iterations as `pairs`. Its product with a `(N,)` or `(2, N)` vector lowers to
+jaxlib's CSR kernel, not the generic fallback (checked on a small matrix, not on the solve's own lowering).
+
+| fixture | arm | build | solve | check | solve / end to end vs `pairs` |
+| --- | --- | --- | --- | --- | --- |
+| `type1` | `pairs` | 0.61 s | 4.41 s | 0.58 s | — |
+| `type1` | `bcsr` | 0.69 s | 3.34 s | 0.60 s | 1.32× / 1.21× |
+| `type1` | `coded` | 0.55 s | 2.49 s | 0.53 s | 1.77× / 1.57× |
+| `type2` | `pairs` | 1.40 s | 23.60 s | 0.79 s | — |
+| `type2` | `bcsr` | 1.84 s | 5.48 s | 0.82 s | 4.31× / 3.17× |
+| `type2` | `coded` | 0.92 s | 4.45 s | 0.90 s | 5.30× / 4.11× |
+
+`bcsr` stores the `cpu` arm's operator, 44.5 / 217.1 B/state at `2^21` against `pairs`' 10.5 / 120.0 (§20, not
+remeasured here). Its build, the host-side layout and sort, is the slowest, which is most of the gap between its
+solve and end-to-end ratios on `type2`.
+
 **The library's own mesh path, on virtual CPU devices** (`--xla_force_host_platform_device_count`, a 1-D
 `Explicit` mesh, `sqd(matvec="pairs")` end to end, median of 3, `scratch` script `vmesh/run.py`, not committed):
 
@@ -1050,7 +1068,8 @@ remains (§19).
 on `type1` and 5.2–6.2× on `type2` (§20), matching the Metal handler. Recomputing each factor from the state
 bits (`lean`), or indexing a table of the few distinct factors (`coded`), brings the operator below `pairs`'
 own memory, 0.70–0.77× on `type1` and 0.42–0.43× on `type2`, at 1.4× and 4.3–4.6× its solve (§22, §23).
-Native JAX gets part of the way: `BCSR` is the same kernel single-threaded at 2–5× `pairs`' memory, and six
+Native JAX gets part of the way: `BCSR`, the same kernel single-threaded, solves 1.32× / 4.31× `pairs` (1.21× /
+3.17× end to end) at 2–4× its operator memory, and six
 virtual CPU devices give `"pairs"` 1.86× on `type2` and lose on `type1` (§21). f32 would be faster still, but it gives a 1e-7 matvec, which the repo has
 closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 
@@ -1117,7 +1136,7 @@ arm is selected.
 | flag | default | meaning |
 | --- | --- | --- |
 | `--num-qubits`, `--patterns`, `--delta`, `--log2-sizes` | 60, `type1 type2`, 0.5, `17 21` | the fixture, as above |
-| `--arms` | `pairs fixed aligned device reuse ffi cpu lean coded` | the library's `"pairs"`; the solver with the global-scale, exponent-aligned, or device-converting kernel, the last with and without buffer reuse, or as a `jax.ffi` call (§19); the row layout as a native CPU `jax.ffi` call (§20); or its factors recomputed (§22) or coded (§23) |
+| `--arms` | `pairs fixed aligned device reuse ffi cpu lean coded bcsr` | the library's `"pairs"`; the solver with the global-scale, exponent-aligned, or device-converting kernel, the last with and without buffer reuse, or as a `jax.ffi` call (§19); the row layout as a native CPU `jax.ffi` call (§20); its factors recomputed (§22) or coded (§23); or the row layout as a native JAX `BCSR` matrix (§21) |
 | `--cpu-threads` | 0 | the CPU arms' threads; 0 uses every hardware thread |
 | `--cpu-prefetch` | 0 | `lean` / `coded`: prefetch `x` this many entries ahead; 0 off (§23) |
 | `--repeats` | 3 | timed solves per arm, alternating, after one untimed warm-up solve each |
