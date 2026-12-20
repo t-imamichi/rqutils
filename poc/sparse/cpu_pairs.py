@@ -8,7 +8,9 @@ operator into the handler once per solve. ``poc/sparse/mlx-pairs.md`` §20.
 
 :class:`LeanOperator` stores 5 B per entry instead of 20, a source index and an X-group id, and the row
 pointers. Each factor is recomputed per matvec from the row's packed state and the group's Z terms, and the
-diagonal and the states are the solve's own arrays, passed to :func:`apply_lean`. §21.
+diagonal and the states are the solve's own arrays, passed to :func:`apply_lean`. §21. With ``codes``, each
+entry's group is replaced by a 1 B index into the operator's distinct factors (2 B past 256), so the matvec
+reads neither states nor Z terms; ``prefetch`` prefetches ``x`` that many entries ahead. §22.
 """
 
 import ctypes
@@ -53,6 +55,9 @@ LIB.CpuPairsLeanLoad.argtypes = [ctypes.c_int64] * 4 + [
     ctypes.c_int64,
 ]
 LIB.CpuPairsLeanStats.argtypes = [_F64]
+LIB.CpuPairsLeanCode.restype = ctypes.c_int64
+LIB.CpuPairsLeanCode.argtypes = [_U8, ctypes.c_int64]
+LIB.CpuPairsLeanPrefetch.argtypes = [ctypes.c_int64]
 jax.ffi.register_ffi_target("cpu_pairs", jax.ffi.pycapsule(LIB.CpuPairs), platform="cpu")
 jax.ffi.register_ffi_target("cpu_pairs_lean", jax.ffi.pycapsule(LIB.CpuPairsLean), platform="cpu")
 
@@ -121,10 +126,12 @@ class LeanOperator(Operator):
 
     Entries are each nonzero transition in both directions, ``(source, group)`` per row; their order within
     a row differs from :class:`Operator`'s. :attr:`bytes` counts what the handler holds; the diagonal and the
-    states are read from the call's arguments.
+    states are read from the call's arguments. :attr:`codes` is the distinct factor count when coded, else 0.
     """
 
-    def __init__(self, hamiltonian, states_u, pairs, threads=0):  # noqa: PLW0231 -- a different load
+    def __init__(  # noqa: PLW0231 -- a different load
+        self, hamiltonian, states_u, pairs, threads=0, codes=False, prefetch=0
+    ):
         states = np.asarray(states_u)
         self.n, nbytes = states.shape
         z, c = np.asarray(hamiltonian.z), np.asarray(hamiltonian.c)
@@ -167,6 +174,15 @@ class LeanOperator(Operator):
         self.bytes = (
             a[0].nbytes + a[1].nbytes + len(a[1]) * group_bytes + sum(x.nbytes for x in a[3:])
         )
+        self.codes = 0
+        if codes:
+            packed = np.ascontiguousarray(states, np.uint8)
+            count = LIB.CpuPairsLeanCode(packed.ctypes.data_as(_U8), 65536)
+            if count > 0:  # else too many distinct factors: the groups stay
+                self.codes = int(count)
+                code_bytes = 1 if count <= 256 else 2
+                self.bytes += len(a[1]) * (code_bytes - group_bytes) + 16 * count
+        LIB.CpuPairsLeanPrefetch(prefetch)
         self.arrays = []  # the handler holds its own copy
 
     def stats(self):

@@ -22,7 +22,9 @@ Arms (``--arms``), one solve each per repeat, alternating:
   (``cpu_pairs.py``, ``--cpu-threads``): no GPU, no emulation. Its width lines time the whole handler call;
 * ``lean``    -- ``cpu`` storing a source and an X group per entry, its factor recomputed from the state bits,
   and reading the diagonal and the states from the solve (``cpu_pairs.LeanOperator``). Built without
-  ``_sparse_operator``: the search, the zero filter and the layout.
+  ``_sparse_operator``: the search, the zero filter and the layout;
+* ``coded``   -- ``lean`` with each entry's group replaced by a 1 B index into the distinct factors, so its
+  matvec reads no states (``LeanOperator(codes=True)``). ``--cpu-prefetch`` applies to both.
 
 Before timing, each FFI arm is checked on the fixture's operator against a scipy matvec, in ulps of each row's
 ``sum |term|``, for real and complex vectors of widths 1-3; its real variant against its complex one's real
@@ -83,7 +85,7 @@ parser.add_argument("--num-qubits", type=int, default=60)
 parser.add_argument("--patterns", nargs="+", default=["type1", "type2"])
 parser.add_argument("--delta", type=float, default=0.5)
 parser.add_argument("--log2-sizes", type=int, nargs="+", default=[17, 21])
-ARMS = ["pairs", "fixed", "aligned", "device", "reuse", "ffi", "cpu", "lean"]
+ARMS = ["pairs", "fixed", "aligned", "device", "reuse", "ffi", "cpu", "lean", "coded"]
 parser.add_argument("--arms", nargs="+", default=ARMS, choices=ARMS)
 parser.add_argument(
     "--repeats", type=int, default=3, help="timed solves per arm, after one warm-up"
@@ -94,9 +96,16 @@ parser.add_argument(
 parser.add_argument(
     "--cpu-threads", type=int, default=0, help="the cpu arm's threads; 0 uses every hardware thread"
 )
+parser.add_argument(
+    "--cpu-prefetch",
+    type=int,
+    default=0,
+    help="lean/coded: prefetch x this many entries ahead; 0 off",
+)
 options = parser.parse_args()
 
-MLX_ARMS = set(options.arms) - {"pairs", "ffi", "cpu", "lean"}
+LEAN = {"lean", "coded"}
+MLX_ARMS = set(options.arms) - {"pairs", "ffi", "cpu"} - LEAN
 mlx_fixed = importlib.import_module("mlx_fixed")  # poc/sparse/, the script's directory
 if mlx_fixed.mx is not None:
     mlx_fixed.mx.set_default_device(mlx_fixed.mx.gpu)
@@ -105,7 +114,12 @@ elif MLX_ARMS:
 #: The FFI arms' modules, each with ``Operator``, ``apply`` and ``STATS``; imported only when selected.
 FFI = {
     arm: importlib.import_module(name)
-    for arm, name in (("ffi", "metal_pairs"), ("cpu", "cpu_pairs"), ("lean", "cpu_pairs"))
+    for arm, name in (
+        ("ffi", "metal_pairs"),
+        ("cpu", "cpu_pairs"),
+        ("lean", "cpu_pairs"),
+        ("coded", "cpu_pairs"),
+    )
     if arm in options.arms
 }
 
@@ -150,8 +164,8 @@ def apply_cpu(vec, d0):
 
 
 def apply_lean(vec, d0, states_u):
-    """``_solve``'s ``apply`` for the ``lean`` arm: ``d0`` and the states ride in ``args``."""
-    return FFI["lean"].apply_lean(vec, d0, states_u)
+    """``_solve``'s ``apply`` for the ``lean`` and ``coded`` arms: ``d0`` and the states ride in ``args``."""
+    return (FFI.get("lean") or FFI["coded"]).apply_lean(vec, d0, states_u)
 
 
 def make_run(apply, with_states=False):
@@ -184,6 +198,7 @@ RUN = {
     "ffi": make_run(apply_ffi),
     "cpu": make_run(apply_cpu),
     "lean": make_run(apply_lean, with_states=True),
+    "coded": make_run(apply_lean, with_states=True),
 }
 
 
@@ -207,8 +222,15 @@ def ulps(got, ref, scale):
 
 def load(arm, op, ham=None, states_u=None, pairs=None):
     """The FFI arm's operator, loaded into its handler; ``lean`` builds from ``pairs`` instead of ``op``."""
-    if arm == "lean":
-        return FFI[arm].LeanOperator(ham, states_u, pairs, threads=options.cpu_threads)
+    if arm in LEAN:
+        return FFI[arm].LeanOperator(
+            ham,
+            states_u,
+            pairs,
+            threads=options.cpu_threads,
+            codes=arm == "coded",
+            prefetch=options.cpu_prefetch,
+        )
     if arm == "cpu":
         return FFI[arm].Operator(op, threads=options.cpu_threads)
     return FFI[arm].Operator(op)
@@ -255,7 +277,7 @@ def ffi_check(ham, states, arm):
         d0.imag
     )  # else the real variant has no complex twin
     worst, same_real, same_width, same_device = 0.0, True, True, device is not None
-    if arm == "lean":
+    if arm in LEAN:
         lean_mv, d0j = jax.jit(FFI[arm].apply_lean), library[0]
 
         def matvec(v):  # the arrays as arguments, never closed over by the jitted function
@@ -304,6 +326,8 @@ def ffi_check(ham, states, arm):
         if arm == "ffi"
         else f"{stats['threads']:.0f} threads"
     )
+    if getattr(loaded, "codes", 0):
+        extra += f"; {loaded.codes} distinct factors"
     lib_bytes = sum(np.asarray(a).nbytes for a in library[1:]) / n
     extra += (
         f"; operator {getattr(loaded, 'bytes', float('nan')) / n:.1f} B/state against pairs'"
@@ -331,12 +355,12 @@ def staged(ham, states, arm):
     t0 = time.perf_counter()
     states_u = jax.block_until_ready(uniquify_states(states_p, size))
     pairs = _group_pairs(ham, states_u)  # one search for the build and the check, as sqd
-    if arm == "lean":  # no entry arrays: the diagonal, then the handler's own layout
+    if arm in LEAN:  # no entry arrays: the diagonal, then the handler's own layout
         operator = (jax.block_until_ready(diagonal(ham, states_u)),)
         HOST[:] = [load(arm, None, ham, states_u, pairs)]
     else:
         operator = jax.block_until_ready(_sparse_operator(ham, states_u, pairs))
-    if arm == "lean":
+    if arm in LEAN:
         pass
     elif arm in FFI:
         op = entries(operator)
