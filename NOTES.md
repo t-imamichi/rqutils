@@ -2433,11 +2433,10 @@ imaginary parts on CUDA only: GH200 2.5–17.9× per iteration, no temp cost, ev
 
 ### sqd `"pairs"` on an Apple GPU: 2.9–3.6× the CPU end to end on `type2` (2026-12-19)
 
-M5 Max, MLX 0.33: `ground_locg` unchanged, its matvec an exponent-aligned integer Metal kernel converting f64
-on the device: float64-class (correctly rounded on these fixtures), residual check passed. `type2` `2^21`–`2^24`:
-solve 4.0–5.5×, end to end 2.9–3.6× (the top of each against one slow CPU run); `type1` 0.96–1.05×, and 1.56×
-solve / 1.38× end to end at `2^24` as a `jax.ffi` call on XLA's buffers. Emulated-f64 vector ops are ~3× JAX only
-from `2^24`, which bounds a full port. `poc/sparse/mlx-pairs.md` §9–§19
+M5 Max: `ground_locg` unchanged, its matvec an exponent-aligned integer Metal kernel (float64-class, checks pass):
+`type2` `2^21`–`2^24` solve 4.0–5.5×, end to end 2.9–3.6×; `type1` 1.56× solve at `2^24` as a `jax.ffi` call. The
+same row layout as a native CPU `jax.ffi` call matches it with no GPU (1.4–1.6× / 5.2–6.2× solve); recomputed or
+table-coded factors cut the operator to 0.42–0.77× `pairs`' at 1.4× / 4.3–4.6×. `poc/sparse/mlx-pairs.md` §9–§23
 
 ## Warm starts, collectives and the eigenpair check (2026-09)
 

@@ -9,7 +9,10 @@ in `/tmp`, uncommitted. Every GPU number is the user's run from their own termin
 `dff0f61` (which did not reproduce §4, after which the timing loop changed), §7 two runs at `d3e3fe2`, §9 at
 `70f39cf`, §11 at `b994af9`, §12 at `92f064d` and `b1e2696`, §13 at `17f661b`, §15's GPU table after `a756c19`, §16 after
 `2cf1be7`, §18's GPU tables at `fa9046f`, `4fab7e3`,
-`3e01a89` and `3eb1f13`, §19's at `5086f44`, `290b010` and `b5337e1`. §17 and §18 are this session's CPU measurements.
+`3e01a89` and `3eb1f13`, §19's at `5086f44`, `290b010` and `b5337e1`, and §20's second `2^24` run. §17, §18 and
+§20–§23 are this session's CPU measurements, on 2026-12-19–20; §21's native-JAX and virtual-mesh numbers and §23's
+dropped ideas come from scripts kept in an uncommitted `scratch-mlx-pairs/` directory, which no committed script
+reproduces.
 
 ## The question
 
@@ -881,6 +884,148 @@ at `type1` `2^24` over the three runs, so the ratios here are within the first r
 `type1` `2^24` the matvec's GPU time is now 4.8 s of a 28.1 s solve.** The other 22.6 s is the solver's CPU
 work, so a faster matvec can no longer move the solve much.
 
+## 20. The row layout as a native CPU `jax.ffi` call: 1.4–1.6× `pairs`' solve on `type1`, 5.2–6.2× on `type2`
+
+**`mlx_solve.py`'s `cpu` arm runs §14's row layout in a native float64 CPU `jax.ffi` handler**: `CpuPairs` in
+`cpu_ffi/cpu_pairs.cc`, driven by `poc/sparse/cpu_pairs.py`, with no GPU and no emulation. Each row gathers its
+own entries, both directions of every pair and its diagonal, so rows are independent and there is no scatter.
+Rows go in blocks of 4096 to a persistent thread pool (18 threads), each row summed in one fixed order and built
+with `-ffp-contract=off`, so the result does not depend on the thread count. A width-2 call runs both columns in
+one pass. The check is §19's: against scipy, and width-2 columns `2^30` apart against each alone.
+
+**The matvec on vectors of the solve's dtype**, complex here (best ms, 18 threads):
+
+| fixture | width | `pairs` | `cpu` |
+| --- | --- | --- | --- |
+| `type1` `2^21` | 1 / 2 | 3.61 / 6.64 | 0.78 / 1.19 (4.6× / 5.6×) |
+| `type2` `2^21` | 1 / 2 | 45.10 / 53.85 | 2.71 / 4.42 (16.7× / 12.2×) |
+| `type1` `2^24` | 1 / 2 | 40.53 / 61.49 | 7.07 / 11.24 (5.7× / 5.5×) |
+| `type2` `2^24` | 1 / 2 | 506.41 / 504.23 | 30.61 / 49.49 (16.5× / 10.2×) |
+
+A first version of the check timed real vectors against `pairs`' complex operator, so the handler ran its real
+variant at half the bytes; it reported 6.1–29×, which is retracted.
+
+**Solves** (median of 3, same iteration counts as `pairs`, eigenvalues within 3.6e-15, worst 3.5–5 ulp):
+
+| fixture | `pairs` | `cpu` | vs `pairs`, solve / end to end | `cpu`'s solve = matvec + rest |
+| --- | --- | --- | --- | --- |
+| `type1` `2^21` | 3.52 s | 2.30 s | 1.53× / — | 0.32 + 1.98 s |
+| `type2` `2^21` | 20.42 s | 3.94 s | 5.18× / — | 1.27 + 2.67 s |
+| `type1` `2^24` | 45.15 s | 28.39 s | 1.59× / 1.35× | — |
+| `type2` `2^24` | 268.50 s | 43.11 s | 6.23× / 4.32× | — |
+
+A second `2^24` run, by the user under load from a concurrent run (`out.txt`, not committed), gave 1.39× and
+6.02×: 34.6 against 48.2 s and 46.7 against 281.1 s, `cpu`'s solve 4.4 s matvec + 30.2 s rest on `type1`.
+**Without a GPU this matches §19's Metal handler**, 1.56× / 5.31× at `2^24`. On both, the matvec is now
+11–41% of the solve and the solver's vector work the rest, as §19 found.
+
+**The cost is memory**: the layout stores a complex factor and a source per entry, 44.5 / 217.1 B/state at
+`2^21` and 49.8 / 251.7 at `2^24` against `pairs`' 10.5 / 120.0 and 13.5 / 144.0, each beside a 16 B/state
+diagonal. `6f1eccf` dropped the per-row degree array (4 B/state less) after these were measured. The build
+also grows on `type2` `2^24`, 17.46 against 11.24 s, which is most of the gap between 6.23× and 4.32×.
+
+## 21. Native JAX instead of an FFI: `BCSR` matches the layout bit for bit at 1.4–3.3× its time
+
+The row layout needs no custom code to run. Two native forms were measured on the same operators, matvec only,
+complex vectors, best ms (`scratch` script `rowjax.py`, not committed; `pairs` and `cpu` columns from the same
+run):
+
+| fixture, width | `pairs` | bucketed gathers | `BCSR` | `cpu` |
+| --- | --- | --- | --- | --- |
+| `type1` `2^21`, 1 | 3.66 | 1.68 | 2.57 | 0.78 |
+| `type1` `2^21`, 2 | 6.73 | 4.91 | 4.47 | 1.20 |
+| `type2` `2^21`, 1 | 44.20 | 9.00 | 4.76 | 2.74 |
+| `type2` `2^21`, 2 | 53.69 | 21.24 | 7.93 | 4.38 |
+| `type1` `2^24`, 1 | 36.75 | 18.25 | 18.01 | 7.01 |
+| `type1` `2^24`, 2 | 60.75 | 38.27 | 29.46 | 11.21 |
+| `type2` `2^24`, 1 | 506.05 | 99.28 | 50.95 | 30.62 |
+| `type2` `2^24`, 2 | 510.48 | 200.84 | 73.69 | 49.17 |
+
+- **`jax.experimental.sparse.BCSR` is bit-identical to `cpu`.** In jax 0.12.1 its `bcsr_dot_general` has a CPU
+  lowering to jaxlib's own CSR kernel (`_csr_spmm_cpu_lowering`, float or complex data, int32/int64 indices).
+  The FFI's thread pool makes `cpu` 1.4–3.3× faster.
+- **Bucketed gathers** (rows grouped by degree, one dense `(rows, k)` gather and sum per degree, §10 of
+  `pairs.md`'s ELL) agree with `cpu` to 2–5e-16, with 1.10–1.41× the entries in slots.
+- **Neither can store less than `pairs`**: both hold a complex factor per entry, in both directions.
+- **`BCOO` has no CPU kernel**, only the generic gather and scatter-add; dedicated lowerings are registered for
+  `cuda` and `rocm`. Pallas has no compiled CPU backend, only `interpret=True`. On NVIDIA, `BCSR` lowers to
+  cuSPARSE only with `jax_bcoo_cusparse_lowering` set, default `False`, and int32 indices; unmeasured there.
+
+**The library's own mesh path, on virtual CPU devices** (`--xla_force_host_platform_device_count`, a 1-D
+`Explicit` mesh, `sqd(matvec="pairs")` end to end, median of 3, `scratch` script `vmesh/run.py`, not committed):
+
+| fixture | 1 device | 6 devices | 12 devices |
+| --- | --- | --- | --- |
+| `type1` `2^17` | 0.32 s | 0.58 s (0.55×) | 0.77 s (0.42×) |
+| `type2` `2^17` | 1.00 s | 0.77 s (1.30×) | 1.13 s (0.88×) |
+| `type1` `2^21` | 5.44 s | 6.51 s (0.84×) | 9.45 s (0.58×) |
+| `type2` `2^21` | 23.39 s | 12.60 s (1.86×) | 15.69 s (1.49×) |
+
+Eigenvalues are identical at every device count. `type2`'s scatter work splits across the six performance
+cores and beats the per-matvec all-gather and reduce-scatter; `type1`'s 0.4 pairs per state cannot. The load
+average reached about 15 by the end of the `2^21` run, so its 12-device row may be contended. Even at 1.86× this
+is about half of what the FFI arms give end to end on `type2` `2^21`.
+
+## 22. The `lean` operator: factors recomputed from the state bits, below `pairs`' memory
+
+**`lean` keeps the layout's speed without its memory** (`cpu_pairs.LeanOperator`, handler `CpuPairsLean`):
+
+- **No factors are stored**: each entry holds its source and its X group (1 B for up to 256 groups). The factor
+  is recomputed per matvec from the row's packed state, `Σ_k c_k (1 − 2·parity(state & z_k))` as
+  `_entry_factors`; it needs only the row's own state, since `H[s, t]`'s factor is computed at row `s`.
+- **The diagonal and the states are the solve's own arrays**, passed to the handler beside the vector, so the
+  layout has no diagonal entry and copies neither.
+- **It is built from `_group_pairs`' searched pairs**, without `_sparse_operator`. Since `6f1eccf` and
+  `1fd77e5` the load lays the rows out in C++ and drops the exactly-zero factors itself, keeping the same
+  entries as `_nonzero_pairs` (the same B/state at every size measured).
+
+| fixture | operator B/state, `pairs` / `cpu` / `lean` | `lean` matvec ms, width 1 / 2 | `lean` solve vs `pairs` |
+| --- | --- | --- | --- |
+| `type1` `2^21` | 10.5 / 44.5 / **8.1** | 1.08 / 1.42 | 1.48× (2.37 s) |
+| `type2` `2^21` | 120.0 / 217.1 / **51.3** | 3.83 / 5.49 | 4.28× (4.77 s) |
+| `type1` `2^24` | 13.5 / 49.8 / **9.5** | 9.69 / 14.44 | 1.39× (30.16 s) |
+| `type2` `2^24` | 144.0 / 251.7 / **59.9** | 36.25 / 56.50 | 4.61× (60.93 s, under load) |
+
+Eigenvalues are within 7.1e-15 of `pairs`', the worst error 5–7 ulp. Iteration counts match, except `type2`
+`2^24` at 196 against 195, and 93 / 87 against 98 / 88 at `2^14`: a row's entries are summed in a different
+order from `cpu`'s. **Recomputing costs 1.25–1.4× `cpu`'s matvec**, mostly the per-entry Z-term loop.
+
+## 23. `coded`: a byte per entry indexing the distinct factors, and what did not pay
+
+**`coded` replaces each entry's group with the index of its factor among the operator's distinct values**
+(`LeanOperator(codes=True)`): both fixtures have 4, so one byte indexes a 64-byte table and the matvec reads
+neither states nor Z terms. Memory is `lean`'s; past 65,536 distinct factors it keeps the groups and recomputes,
+so it is never worse than `lean`. Its output is bit-identical to `lean`'s, real and complex, widths 1–3.
+
+**Matvec, `2^21`, best ms, width 1 / 2**, measured with the machine under load from other work (load average
+about 12–15), so compare within a row:
+
+| fixture | prefetch | `cpu` | `lean` | `coded` |
+| --- | --- | --- | --- | --- |
+| `type1` | 0 | 1.10 / 1.48 | 1.18 / 1.68 | **0.84 / 1.33** |
+| `type1` | 16 | 0.88 / 1.55 | 1.15 / 1.43 | **0.69 / 1.12** |
+| `type1` | 64 | 0.93 / 1.41 | 1.32 / 1.49 | **0.70 / 1.18** |
+| `type2` | 0 | 3.44 / 4.97 | 4.19 / 6.55 | **2.34 / 4.03** |
+| `type2` | 16 | 2.93 / 5.17 | 4.57 / 6.03 | **2.47 / 3.96** |
+| `type2` | 64 | 2.95 / 4.73 | 4.15 / 5.13 | **2.34 / 3.44** |
+
+- **`coded` is 1.3–1.9× `lean` and 1.0–1.5× `cpu`**, reading 5 B per entry against `cpu`'s 20.
+- **`--cpu-prefetch`** (software prefetch of `x` that many entries ahead) gains about 17% on `type1` at either
+  distance and is mixed on `type2`. Not settled under this load.
+- **Solves under the same load** swung up to 1.8× between runs (Open, item 8), so no solve ratio is quoted; the
+  closest, `type2` `2^21` at load average ~13, is `coded` 4.55 s against `pairs`' 25.71 s and `lean`'s 5.34 s.
+
+**Builds.** Moving the layout and the zero filter into the C++ load cut `lean`'s `type2` `2^21` build from
+1.44–1.56 s to 0.90 s under load, against `pairs`' 1.37 s. Of that build, the library's pair search is about
+0.56 s and the C++ load 0.11 s.
+
+**Tried and dropped**, each measured in a fresh process, scripts in the uncommitted `scratch` directory:
+
+- **A float64 copy of the diagonal** for the handler, halving its reads: bit-identical output, 2–8% on `type1`'s
+  matvec and 0.6–1.1% on `type2`'s (interleaved, 25 rounds, 16–25 wins), about 1% of a solve, for +8 B/state.
+- **Codes assigned during the load** instead of a second pass: the load was 0.029 → 0.020 s on `type1` and
+  0.126 → 0.113 s on `type2` at `2^21`, within noise, for per-thread maps and a remap step.
+
 ## What it means
 
 **With its matvec on this Apple GPU, an `sqd` solve's solve stage is 4.0–5.5× the library's CPU `"pairs"` on
@@ -899,7 +1044,14 @@ both patterns: 56% on `type1` at `2^24`, where the GPU kernel does it 3.7× fast
 entries per state, that saving dwarfs the per-call copies and the GPU wins. On `type1`, with 0.4, the copies
 and callback round trips eat it, and the hybrid's solve stage is 0.97–1.09× `pairs`' (§16). A `jax.ffi` call removes that traffic: 1.56× in the
 solve and 1.38× end to end at `2^24`, near the 1.69× ceiling, after which the solver's CPU vector work is what
-remains (§19). f32 would be faster still, but it gives a 1e-7 matvec, which the repo has
+remains (§19).
+
+**The GPU is not needed for that.** The same row layout as a native CPU `jax.ffi` call solves 1.4–1.6× `pairs`
+on `type1` and 5.2–6.2× on `type2` (§20), matching the Metal handler. Recomputing each factor from the state
+bits (`lean`), or indexing a table of the few distinct factors (`coded`), brings the operator below `pairs`'
+own memory, 0.70–0.77× on `type1` and 0.42–0.43× on `type2`, at 1.4× and 4.3–4.6× its solve (§22, §23).
+Native JAX gets part of the way: `BCSR` is the same kernel single-threaded at 2–5× `pairs`' memory, and six
+virtual CPU devices give `"pairs"` 1.86× on `type2` and lose on `type1` (§21). f32 would be faster still, but it gives a 1e-7 matvec, which the repo has
 closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 
 ## Open
@@ -929,6 +1081,14 @@ closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 6. **`body()`'s single-column matvec** is padded to two columns in `fixed`/`aligned`, wasting a quarter
    of the kernel's work (§8). `device` runs it at width 1.
 7. The scatter, ELL and degree-ordered arms were not rerun under the new loop.
+8. **The CPU arms' solves on a quiet machine** (§23): `coded` at `2^24`, and `pairs` / `lean` / `coded` solves
+   at `2^21` and `2^24` interleaved. §23's solves and matvecs ran under load from other work.
+9. **The CPU handler's knobs**: thread count (6 performance cores against all 18), rows per block (fixed 4096)
+   and a default prefetch distance (§23), each a sweep on a quiet machine.
+10. **The build at `2^24`**: split into the pair search, the diagonal and the load before writing a C++ search.
+    At `2^21` the search is about 60% of `lean`'s build (§23).
+11. **`BCSR` through cuSPARSE on a GPU** (§21), unmeasured, and the virtual-mesh switch point across more
+    Hamiltonians than these two.
 
 ## The script
 
@@ -957,8 +1117,9 @@ arm is selected.
 | flag | default | meaning |
 | --- | --- | --- |
 | `--num-qubits`, `--patterns`, `--delta`, `--log2-sizes` | 60, `type1 type2`, 0.5, `17 21` | the fixture, as above |
-| `--arms` | `pairs fixed aligned device reuse ffi cpu` | the library's `"pairs"`; the solver with the global-scale, exponent-aligned, or device-converting kernel, the last with and without buffer reuse, or as a `jax.ffi` call (§19); or the row layout as a native CPU `jax.ffi` call (§20) |
-| `--cpu-threads` | 0 | the `cpu` arm's threads; 0 uses every hardware thread |
+| `--arms` | `pairs fixed aligned device reuse ffi cpu lean coded` | the library's `"pairs"`; the solver with the global-scale, exponent-aligned, or device-converting kernel, the last with and without buffer reuse, or as a `jax.ffi` call (§19); the row layout as a native CPU `jax.ffi` call (§20); or its factors recomputed (§22) or coded (§23) |
+| `--cpu-threads` | 0 | the CPU arms' threads; 0 uses every hardware thread |
+| `--cpu-prefetch` | 0 | `lean` / `coded`: prefetch `x` this many entries ahead; 0 off (§23) |
 | `--repeats` | 3 | timed solves per arm, alternating, after one untimed warm-up solve each |
 | `--oracle-log2` | 14 | largest size checked against `hproj` + `eigsh` |
 
@@ -980,8 +1141,8 @@ arm is selected.
 | `--widths` | `1 2` | columns per call |
 | `--rounds`, `--warmup`, `--inner` | 25, 3, 5 | as `mlx_pairs.py` |
 
-`cpu_pairs.py` (§20) builds `cpu_ffi/cpu_pairs.cc` the same way, through `ffi_build.py`, which
-`metal_build.py` also uses. `metal_build.py` builds the library both scripts load into the temp directory, keyed by a hash of
+`cpu_pairs.py` (§20, §22, §23) builds `cpu_ffi/cpu_pairs.cc` the same way, through `ffi_build.py`, which
+`metal_build.py` also uses; the cache key also holds jaxlib's version. `metal_build.py` builds the library both scripts load into the temp directory, keyed by a hash of
 `metal_ffi/metal_ffi.mm` and jaxlib's FFI headers' path, so editing the source rebuilds it. `mlx_solve.py`'s
 `ffi` arm needs no mlx; without it the check skips `DeviceMatvec`.
 
