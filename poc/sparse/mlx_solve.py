@@ -151,21 +151,13 @@ def apply_callback(vec, d0):
     return jax.pure_callback(host_apply, jax.ShapeDtypeStruct(vec.shape, vec.dtype), vec)
 
 
-def apply_ffi(vec, d0):
-    """``_solve``'s ``apply`` for the ``ffi`` arm: the handler applies the operator last loaded."""
-    del d0
-    return FFI["ffi"].apply(vec)
-
-
-def apply_cpu(vec, d0):
-    """``_solve``'s ``apply`` for the ``cpu`` arm."""
-    del d0
-    return FFI["cpu"].apply(vec)
-
-
-def apply_lean(vec, d0, states_u):
-    """``_solve``'s ``apply`` for the ``lean`` and ``coded`` arms: ``d0`` and the states ride in ``args``."""
-    return (FFI.get("lean") or FFI["coded"]).apply_lean(vec, d0, states_u)
+def apply_for(arm):
+    """``_solve``'s ``apply`` for an FFI arm, the handler's operator last loaded; ``lean``/``coded`` also take
+    the states, riding in ``args`` beside ``d0``."""
+    module = FFI[arm]
+    if arm in LEAN:
+        return module.apply_lean
+    return lambda vec, d0: module.apply(vec)
 
 
 def make_run(apply, with_states=False):
@@ -193,13 +185,8 @@ def make_run(apply, with_states=False):
     return run
 
 
-RUN = {
-    "callback": make_run(apply_callback),
-    "ffi": make_run(apply_ffi),
-    "cpu": make_run(apply_cpu),
-    "lean": make_run(apply_lean, with_states=True),
-    "coded": make_run(apply_lean, with_states=True),
-}
+RUN = {"callback": make_run(apply_callback)}
+RUN.update({arm: make_run(apply_for(arm), with_states=arm in LEAN) for arm in FFI})
 
 
 def fixture(pattern, log2):
@@ -253,8 +240,9 @@ def best_ms(fn, *args, trials=7):
     return 1e3 * min(times)
 
 
-def ffi_check(ham, states, arm):
-    """An FFI arm's matvec on this fixture's operator against scipy, its own variants and ``DeviceMatvec``."""
+def check_inputs(ham, states):
+    """What every FFI arm's check shares, built once per fixture: the operator, its scipy twin, and
+    ``_apply_pairs``' best ms at widths 1 and 2 on vectors of the solve's dtype."""
     ham, states_p, size = _sqd_inputs(ham, states, None, False, Matvec.PAIRS, 0.0, None, (32, 2))
     states_u = uniquify_states(states_p, size)
     pairs = _group_pairs(ham, states_u)
@@ -269,13 +257,40 @@ def ffi_check(ham, states, arm):
         ),
         shape=(n, n),
     ).tocsr()
-    absa = abs(a)
+    complex_op = np.iscomplexobj(d) or np.iscomplexobj(d0)  # a real vector runs the real variant
+    rng = np.random.default_rng(7)
+    vecs = []
+    for width in (1, 2):
+        shape = (width, n) if width > 1 else (n,)
+        v = rng.standard_normal(shape)
+        vecs.append(jnp.asarray(v + 1j * rng.standard_normal(shape) if complex_op else v))
+    pairs_mv = jax.jit(_apply_pairs)
+    base = [best_ms(pairs_mv, v, *library) for v in vecs]
+    return {
+        "ham": ham,
+        "states_u": states_u,
+        "pairs": pairs,
+        "library": library,
+        "op": op,
+        "a": a,
+        "absa": abs(a),
+        "vecs": vecs,
+        "base": base,
+    }
+
+
+def ffi_check(inputs, arm):
+    """An FFI arm's matvec on this fixture's operator against scipy, its own variants and ``DeviceMatvec``."""
+    ham, states_u, pairs, library, op = (
+        inputs[k] for k in ("ham", "states_u", "pairs", "library", "op")
+    )
+    a, absa = inputs["a"], inputs["absa"]
+    d0, _, _, d = op
+    n = len(d0)
     loaded = load(arm, op, ham, states_u, pairs)
     device = mlx_fixed.DeviceMatvec(op) if arm == "ffi" and mlx_fixed.mx is not None else None
     rng = np.random.default_rng(5)
-    real_factors = not np.any(d.imag) and not np.any(
-        d0.imag
-    )  # else the real variant has no complex twin
+    real_factors = not np.any(d.imag) and not np.any(d0.imag)  # else no complex twin to compare
     worst, same_real, same_width, same_device = 0.0, True, True, device is not None
     if arm in LEAN:
         lean_mv, d0j = jax.jit(FFI[arm].apply_lean), library[0]
@@ -311,16 +326,9 @@ def ffi_check(ham, states, arm):
                 yc.view(np.uint64), np.asarray(device(vc)).view(np.uint64)
             )
     stats = loaded.stats()
-    pairs_mv = jax.jit(_apply_pairs)
-    times = []
-    for width in (1, 2):
-        shape = (width, n) if width > 1 else (n,)
-        v = rng.standard_normal(shape)
-        if np.iscomplexobj(d) or np.iscomplexobj(
-            d0
-        ):  # the solve's dtype: a real v runs the real variant
-            v = v + 1j * rng.standard_normal(shape)
-        times.append((best_ms(pairs_mv, jnp.asarray(v), *library), best_ms(matvec, jnp.asarray(v))))
+    times = [
+        (base, best_ms(matvec, v)) for base, v in zip(inputs["base"], inputs["vecs"], strict=True)
+    ]
     extra = (
         f"wraps widened to whole pages {stats['rounded']:.0f}, copied {stats['copied']:.0f}"
         if arm == "ffi"
@@ -355,19 +363,18 @@ def staged(ham, states, arm):
     t0 = time.perf_counter()
     states_u = jax.block_until_ready(uniquify_states(states_p, size))
     pairs = _group_pairs(ham, states_u)  # one search for the build and the check, as sqd
+    HOST.clear()  # the last solve's operator, before this one is built
     if arm in LEAN:  # no entry arrays: the diagonal, then the handler's own layout
         operator = (jax.block_until_ready(diagonal(ham, states_u)),)
         HOST[:] = [load(arm, None, ham, states_u, pairs)]
-    else:
+    elif arm == "pairs":
         operator = jax.block_until_ready(_sparse_operator(ham, states_u, pairs))
-    if arm in LEAN:
-        pass
     elif arm in FFI:
-        op = entries(operator)
+        op = entries(jax.block_until_ready(_sparse_operator(ham, states_u, pairs)))
         HOST[:] = [load(arm, op)]
         operator = (jnp.asarray(op[0]),)
-    elif arm != "pairs":
-        op = entries(operator)
+    else:
+        op = entries(jax.block_until_ready(_sparse_operator(ham, states_u, pairs)))
         kind = {"fixed": "FixedMatvec", "aligned": "AlignedMatvec"}.get(arm, "DeviceMatvec")
         kwargs = {"reuse": True} if arm == "reuse" else {}
         HOST[:] = [getattr(mlx_fixed, kind)(op, **kwargs)]
@@ -411,8 +418,11 @@ def measure(pattern, log2):
     if log2 <= options.oracle_log2:
         oracle = float(eigsh(hproj(ham, states), k=1, which="SA", return_eigenvectors=False)[0])
         print(f"  oracle (hproj + eigsh) {oracle:.12f}", flush=True)
-    for arm in FFI:
-        ffi_check(ham, states, arm)
+    if FFI:
+        inputs = check_inputs(ham, states)
+        for arm in FFI:
+            ffi_check(inputs, arm)
+        del inputs
     runs = {arm: [] for arm in options.arms}
     for arm in options.arms:  # warm-up: compile, and the first Metal kernel build
         staged(ham, states, arm)
