@@ -17,7 +17,7 @@ measurement to make first.
 | rank | change | platform | gain | memory | new code | status |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | row-layout `"coded"` matvec, CPU `jax.ffi` | macOS, Linux CPU | solve 1.53× / 6.28×, end to end 1.43× / 5.17× at `2^24` | operator 0.70–0.77× / 0.42–0.43× `pairs`' | ~740 lines C++ + Python in the proof of concept, plus packaging | *measured* in `poc/` |
-| 2 | `"csr"` revived on `jax.experimental.sparse.BCSR` | macOS, Linux CPU | solve 1.33× / 4.96×, end to end 1.25× / 3.66× at `2^24` | operator 1.7–2.1× `pairs`', solve +16–32% | ~30 lines, pure JAX | *measured* at `2^21`, `2^24` |
+| 2 | a `jax.experimental.sparse.BCSR` kernel, replacing `"tables"` | macOS, Linux CPU | solve 1.33× / 4.96×, end to end 1.25× / 3.66× `pairs` at `2^24`; 11–13× `"tables"` at `2^21` | operator 1.7–2.1× `pairs`', solve +16–32%; 0.22–0.23× `"tables"`' | ~30 lines, pure JAX | *measured* at `2^21`, `2^24` |
 | 3 | 6 virtual CPU devices, existing mesh path | macOS | end to end 0.84× `type1`, 1.86× `type2` | unmeasured | none (a documentation note) | *measured* at `2^17`, `2^21` |
 | 4 | cuSPARSE `BCSR` A/B against tuned `"pairs"` | NVIDIA | expected about a tie | ~2× `pairs`' | a flag and the rank-2 code | *unmeasured* |
 | 5 | `"coded"` as a Pallas kernel | NVIDIA | unknown; memory is the prize | ~0.4–0.8× `pairs`' (*estimated*) | a Pallas kernel, shared layout builder | *unmeasured* |
@@ -89,7 +89,7 @@ This is the decision that shapes the rest (§6).
 - interleaved `pairs` / `lean` / `coded` solves at `2^21` and `2^24`;
 - the thread count (6 against 18), rows per block, and a default prefetch distance.
 
-### 3.2 If native code is ruled out: `"csr"` on `jax.experimental.sparse.BCSR`
+### 3.2 If native code is ruled out: a `jax.experimental.sparse.BCSR` kernel
 
 - **What it is**: `BCSR`'s `bcsr_dot_general` lowers on CPU to jaxlib's own CSR kernel. Its output is
   bit-identical to the native layout's.
@@ -102,8 +102,24 @@ This is the decision that shapes the rest (§6).
   operator with the diagonal included. The solver's own vectors, the same for every arm, dilute that to 16% more
   memory for the whole solve on `type1` and 32% on `type2`. Its host-side layout build also has the highest peak,
   14% above `pairs`' on `type2`. `coded`, for comparison, is 21% below `pairs` on `type2`.
-- **Recommendation**: enable it only where pairs per state are high: on `type1` its +16% memory buys 1.2–1.25×
-  end to end, on `type2` its +32% buys 3.2–3.7×.
+- **Against `"tables"`** (*measured*, §21, `2^21`, load 4–6): 11.4× / 12.7× faster end to end at 0.22× / 0.23×
+  the solve's memory, with identical eigenvalues and iterations. `"tables"` holds an index and a factor for every
+  X group and state, misses included; `BCSR` holds only the entries inside the subspace. It is the one other
+  kernel `BCSR` can replace: `"indices"` and `"onthefly"` store no factors, and jaxlib's kernel reads stored ones.
+  The gap is larger than the library docs' `"pairs"` at 3.1–4.0× `"tables"` predicts (4–5×); no `"pairs"` arm ran
+  alongside.
+- **It cannot be made faster in pure JAX** (*measured*, §21, matvec at `2^21`):
+  - split into row blocks, the CSR calls run one after another: up to 2.4× slower;
+  - over 4–16 virtual devices, the per-matvec all-gather costs more than the split saves, and even without it
+    the split gives `type1` 1.5–1.7× and `type2` nothing;
+  - keeping the diagonal out of the matrix saves 20 B/state (about a tenth of `type1`'s solve memory) for a
+    6–29% slower matvec. Not worth it on `type2`, and only a memory knob on `type1`.
+
+  The remaining cheap gain is the build: profile it, then build the layout straight from the searched pairs.
+- **Recommendation**: add it as a kernel in place of `"tables"`, which it beats on both axes, and enable it
+  only where pairs per state are high. On `type1` its +16% memory over `"pairs"` buys 1.2–1.25× end to end, on
+  `type2` its +32% buys 3.2–3.7×. Select it from a memory budget computed after the pair search, falling back
+  to `"pairs"`, and pin its lowering to jaxlib's CSR call in a test, since the API is experimental.
 
 **Ruled out, read from jax 0.12.1's source:**
 
@@ -153,7 +169,8 @@ None of the CPU results transfer automatically. On a GH200, `"pairs"`' scatter-a
 already tuned, and the row-sorted layouts measured there lost or were mixed (`poc/sparse/tune.md` §3):
 
 - `"ell"`: 0.28–1.50× tuned `"pairs"` per iteration, at +36% operator memory.
-- `"csr"`: dominated.
+- `"csr"`: dominated. It was a target-sorted scatter in XLA ops, not jaxlib's CSR kernel, so it says nothing
+  about §4.1.
 
 ### 4.1 One cheap A/B first: cuSPARSE `BCSR`
 
@@ -162,7 +179,7 @@ already tuned, and the row-sorted layouts measured there lost or were mixed (`po
   int32 indices, and matching data and vector dtypes. Otherwise it silently uses the generic path.
 - **Expectation** (*estimated*): about a tie with tuned `"pairs"`. It reads about twice the operator bytes, but
   needs no atomics.
-- **Cost**: §3.2's code plus the flag.
+- **Cost**: §3.2's code plus the flag. If it wins, it replaces `"tables"` on NVIDIA too.
 
 ### 4.2 The real prize is memory: `"coded"` as a Pallas kernel
 
@@ -197,6 +214,8 @@ a memory feature or also a speed one, and whether the solver's vector work is wo
 - **Whether an opt-in fast residual check is acceptable**, trading the check's independence for about 10% end to
   end (§3.1).
 - **Target sizes on NVIDIA**: whether memory per GPU binds, which decides whether §4.2 is worth building.
+- **Whether `BCSR` replaces `"tables"`** or sits beside it as a fifth kernel (§3.2). Removing `"tables"` is a
+  public-API break, like the `"csr"` and `"ell"` removals.
 
 ## References
 
@@ -205,7 +224,7 @@ a memory feature or also a speed one, and whether the solver's vector work is wo
   - §15: vector ops on the GPU;
   - §19: Metal `jax.ffi`;
   - §20: CPU `jax.ffi`;
-  - §21: native JAX and the virtual mesh;
+  - §21: native JAX (`BCSR`, against `"pairs"`, `"tables"` and its native speed-ups) and the virtual mesh;
   - §22: `lean`;
   - §23: `coded` and the dropped ideas;
   - Open: items 8–11.
@@ -215,4 +234,4 @@ a memory feature or also a speed one, and whether the solver's vector work is wo
 - Code on `mlx-pairs`:
   - `poc/sparse/cpu_ffi/cpu_pairs.cc` and `poc/sparse/cpu_pairs.py`;
   - `poc/sparse/ffi_build.py`;
-  - `poc/sparse/mlx_solve.py`, arms `cpu`, `lean` and `coded`.
+  - `poc/sparse/mlx_solve.py`, arms `cpu`, `lean`, `coded` and `bcsr`.
