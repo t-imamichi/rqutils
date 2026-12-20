@@ -17,7 +17,7 @@ measurement to make first.
 | rank | change | platform | gain | memory | new code | status |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | row-layout `"coded"` matvec, CPU `jax.ffi` | macOS, Linux CPU | solve 1.53× / 6.28×, end to end 1.43× / 5.17× at `2^24` | operator 0.70–0.77× / 0.42–0.43× `pairs`' | ~740 lines C++ + Python in the proof of concept, plus packaging | *measured* in `poc/` |
-| 2 | a `jax.experimental.sparse.BCSR` kernel, replacing `"tables"` | macOS, Linux CPU | solve 1.33× / 4.96×, end to end 1.25× / 3.66× `pairs` at `2^24`; 11–13× `"tables"` at `2^21` | operator 1.7–2.1× `pairs`', solve +16–32%; 0.22–0.23× `"tables"`' | ~30 lines, pure JAX | *measured* at `2^21`, `2^24` |
+| 2 | a `jax.experimental.sparse.BCSR` kernel, replacing `"tables"` | macOS, Linux CPU | solve 1.33× / 4.96×, end to end 1.25× / 3.66× `pairs` at `2^24` (~1.27× / ~4.06× with a direct build, *estimated*); 11–13× `"tables"` at `2^21` | operator 1.7–2.1× `pairs`', solve +16–32%; 0.22–0.23× `"tables"`' | ~30 lines, pure JAX | *measured* at `2^21`, `2^24` |
 | 3 | 6 virtual CPU devices, existing mesh path | macOS | end to end 0.84× `type1`, 1.86× `type2` | unmeasured | none (a documentation note) | *measured* at `2^17`, `2^21` |
 | 4 | cuSPARSE `BCSR` A/B against tuned `"pairs"` | NVIDIA | expected about a tie | ~2× `pairs`' | a flag and the rank-2 code | *unmeasured* |
 | 5 | `"coded"` as a Pallas kernel | NVIDIA | unknown; memory is the prize | ~0.4–0.8× `pairs`' (*estimated*) | a Pallas kernel, shared layout builder | *unmeasured* |
@@ -98,6 +98,17 @@ This is the decision that shapes the rest (§6).
 - **Solve gain** (*measured*, §21, light load): 1.32× / 4.31× at `2^21` and 1.33× / 4.96× at `2^24` on
   `type1` / `type2`; end to end 1.21× / 3.17× and 1.25× / 3.66×. Its host-side layout build is the slowest of
   the arms, 19.5 s against `pairs`' 11.4 s on `type2` `2^24`. `coded` was 1.53× / 6.28× in the same run.
+- **A direct build closes that gap** (*measured*, §21, load 2–6.5): 1.64× / 1.75× faster on `type2` at `2^21` /
+  `2^24` (19.5 → 11.1 s, level with `pairs`' own), 1.07–1.08× on `type1`, the same entries in every row. It
+  replaces `_sparse_operator` plus a host column sort with:
+  - one factor pass, where the library computes every factor twice;
+  - the zeros dropped on the host;
+  - placement group by group with a running counter per row, sort-free because a state is in at most one pair
+    per X group. This is the library's old `_sort_by_target`; here it beats a stable device sort by row 2.5×.
+
+  With it, `type2` `2^24` end to end would be about 4.06× `pairs`' (*estimated*, from the earlier solve times).
+  `type1` gains little: the shared state uniquification, pair search and 1.1 s diagonal dominate its build.
+  Its build-time peak is unmeasured.
 - **Cost** (*measured*, §21, `2^21`): it stores a complex factor per entry in both directions, 1.7–2.1× `pairs`'
   operator with the diagonal included. The solver's own vectors, the same for every arm, dilute that to 16% more
   memory for the whole solve on `type1` and 32% on `type2`. Its host-side layout build also has the highest peak,
@@ -115,11 +126,12 @@ This is the decision that shapes the rest (§6).
   - keeping the diagonal out of the matrix saves 20 B/state (about a tenth of `type1`'s solve memory) for a
     6–29% slower matvec. Not worth it on `type2`, and only a memory knob on `type1`.
 
-  The remaining cheap gain is the build: profile it, then build the layout straight from the searched pairs.
+  The cheap gain left was the build, and the direct build above takes it.
 - **Recommendation**: add it as a kernel in place of `"tables"`, which it beats on both axes, and enable it
   only where pairs per state are high. On `type1` its +16% memory over `"pairs"` buys 1.2–1.25× end to end, on
   `type2` its +32% buys 3.2–3.7×. Select it from a memory budget computed after the pair search, falling back
-  to `"pairs"`, and pin its lowering to jaxlib's CSR call in a test, since the API is experimental.
+  to `"pairs"`, and pin its lowering to jaxlib's CSR call in a test, since the API is experimental. Build it
+  directly from the searched pairs, not through `_sparse_operator`.
 
 **Ruled out, read from jax 0.12.1's source:**
 
@@ -189,7 +201,7 @@ already tuned, and the row-sorted layouts measured there lost or were mixed (`po
   - recomputing a factor or looking it up in a tiny table is cheap;
   - per-row gathers write each output once, with no atomics.
 - **Why Pallas**: it compiles through JAX itself (Mosaic GPU), so there is no C++ build to package. It can share
-  §3.1's host-side layout builder.
+  the direct, sort-free layout builder of §3.2.
 - **Speed**: *unmeasured*. Prototype it on a GH200 against tuned `"pairs"`, at the sizes you target.
 
 ### 4.3 Profile before optimizing anything else
@@ -199,7 +211,10 @@ a memory feature or also a speed one, and whether the solver's vector work is wo
 
 ## 5. Proposed order
 
-1. **Quiet reruns on the Mac** (§3.1), to confirm the `coded` and `2^24` numbers.
+1. **Quiet reruns on the Mac** (§3.1), to confirm the `coded` and `2^24` numbers. Add one cheap A/B for the
+   library as it is: whether group-by-group placement also beats `"pairs"`' device sort by `i`, 3.3 s of
+   `type2`'s `2^24` build (`mlx-pairs.md`, Open item 10). Computing `"pairs"`' factors once instead of twice is
+   not worth it, about 0.2% end to end (§21).
 2. **The packaging decision** (§6), then **the `"coded"` CPU kernel as an opt-in `Matvec`**, with tests: against
    an independent reference, per CLAUDE.md, and the width-2 columns-`2^30`-apart check the proof of concept
    already runs.
