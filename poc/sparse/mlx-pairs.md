@@ -983,6 +983,27 @@ as `scratch-mlx-pairs/bcsr24.txt`.
 the slowest: 19.5 s against `pairs`' 11.4 s on `type2` `2^24`, most of the gap between its 4.96× solve and 3.66×
 end to end.
 
+**Memory at `2^21`**, one solve per arm in a fresh process (`scratch-mlx-pairs/bcsrmem/mem.py`, not committed):
+the arrays the solve holds, XLA's `memory_analysis()` of the compiled solve, and the process's peak RSS
+(`ru_maxrss`, a high-water mark over the whole process: jax, the fixture, compilation and the build). The
+operator includes the 16 B/state diagonal each arm keeps; `coded`'s includes what its handler holds.
+
+| fixture | arm | operator | XLA arguments + temporaries (+ handler) | peak RSS |
+| --- | --- | --- | --- | --- |
+| `type1` | `pairs` | 26.5 B/state, 53 MiB | 69 + 289 = 358 MiB | 3,472 MiB |
+| `type1` | `bcsr` | 56.5 B/state, 113 MiB (2.1×) | 129 + 288 = 417 MiB (+16%) | 3,566 MiB |
+| `type1` | `coded` | 24.1 B/state, 48 MiB (0.91×) | 64 + 288 + 16 = 368 MiB (+3%) | 3,497 MiB |
+| `type2` | `pairs` | 136.0 B/state, 272 MiB | 288 + 289 = 577 MiB | 4,283 MiB |
+| `type2` | `bcsr` | 229.1 B/state, 458 MiB (1.7×) | 474 + 288 = 762 MiB (+32%) | 4,870 MiB (+14%) |
+| `type2` | `coded` | 67.3 B/state, 135 MiB (0.49×) | 64 + 288 + 103 = 455 MiB (−21%) | 3,544 MiB (−17%) |
+
+- **The solver's temporaries are the same for every arm**, 288–289 MiB, about 144 B/state of complex working
+  vectors. On `type1` that is 5× the operator, so `bcsr`'s doubled operator costs 16% of the solve's memory.
+- **`coded` passes the states as an argument**, which the other arms' solves do not take. That offsets its
+  smaller operator on `type1`.
+- **`bcsr`'s `type2` peak is its build**: 4,868 MiB before the solve began, from the host layout's full-size
+  copies. The other arms' solves raised their peaks by 290–322 MiB, about XLA's temporaries.
+
 **The library's own mesh path, on virtual CPU devices** (`--xla_force_host_platform_device_count`, a 1-D
 `Explicit` mesh, `sqd(matvec="pairs")` end to end, median of 3, `scratch` script `vmesh/run.py`, not committed):
 
@@ -1087,7 +1108,8 @@ on `type1` and 5.2–6.2× on `type2` (§20), matching the Metal handler. Recomp
 bits (`lean`), or indexing a table of the few distinct factors (`coded`), brings the operator below `pairs`'
 own memory, 0.70–0.77× on `type1` and 0.42–0.43× on `type2`, at 1.4–1.8× and 4.3–6.3× its solve (§22, §23; `coded` 1.43× / 5.17× end to end at `2^24`).
 Native JAX gets part of the way: `BCSR`, the same kernel single-threaded, solves 1.32–1.33× / 4.31–4.96× `pairs`
-(1.21–1.25× / 3.17–3.66× end to end, `2^21`–`2^24`) at 2–4× its operator memory, and six
+(1.21–1.25× / 3.17–3.66× end to end, `2^21`–`2^24`) at 1.7–2.1× its operator memory, 16–32% more for the
+whole solve at `2^21`, and six
 virtual CPU devices give `"pairs"` 1.86× on `type2` and lose on `type1` (§21). f32 would be faster still, but it gives a 1e-7 matvec, which the repo has
 closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 

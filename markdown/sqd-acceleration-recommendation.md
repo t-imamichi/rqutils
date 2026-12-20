@@ -17,7 +17,7 @@ measurement to make first.
 | rank | change | platform | gain | memory | new code | status |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | row-layout `"coded"` matvec, CPU `jax.ffi` | macOS, Linux CPU | solve 1.53× / 6.28×, end to end 1.43× / 5.17× at `2^24` | operator 0.70–0.77× / 0.42–0.43× `pairs`' | ~740 lines C++ + Python in the proof of concept, plus packaging | *measured* in `poc/` |
-| 2 | `"csr"` revived on `jax.experimental.sparse.BCSR` | macOS, Linux CPU | solve 1.33× / 4.96×, end to end 1.25× / 3.66× at `2^24` | 2–4× `pairs`' | ~30 lines, pure JAX | *measured* at `2^21`, `2^24` |
+| 2 | `"csr"` revived on `jax.experimental.sparse.BCSR` | macOS, Linux CPU | solve 1.33× / 4.96×, end to end 1.25× / 3.66× at `2^24` | operator 1.7–2.1× `pairs`', solve +16–32% | ~30 lines, pure JAX | *measured* at `2^21`, `2^24` |
 | 3 | 6 virtual CPU devices, existing mesh path | macOS | end to end 0.84× `type1`, 1.86× `type2` | unmeasured | none (a documentation note) | *measured* at `2^17`, `2^21` |
 | 4 | cuSPARSE `BCSR` A/B against tuned `"pairs"` | NVIDIA | expected about a tie | ~2× `pairs`' | a flag and the rank-2 code | *unmeasured* |
 | 5 | `"coded"` as a Pallas kernel | NVIDIA | unknown; memory is the prize | ~0.4–0.8× `pairs`' (*estimated*) | a Pallas kernel, shared layout builder | *unmeasured* |
@@ -98,10 +98,12 @@ This is the decision that shapes the rest (§6).
 - **Solve gain** (*measured*, §21, light load): 1.32× / 4.31× at `2^21` and 1.33× / 4.96× at `2^24` on
   `type1` / `type2`; end to end 1.21× / 3.17× and 1.25× / 3.66×. Its host-side layout build is the slowest of
   the arms, 19.5 s against `pairs`' 11.4 s on `type2` `2^24`. `coded` was 1.53× / 6.28× in the same run.
-- **Cost**: it stores a complex factor per entry in both directions, 2–4× `pairs`' operator memory, plus a
-  host-side sort.
-- **Recommendation**: enable it only where pairs per state are high: on `type1` its 2–4× memory buys 1.2–1.25×
-  end to end, on `type2` 3.2–3.7×.
+- **Cost** (*measured*, §21, `2^21`): it stores a complex factor per entry in both directions, 1.7–2.1× `pairs`'
+  operator with the diagonal included. The solver's own vectors, the same for every arm, dilute that to 16% more
+  memory for the whole solve on `type1` and 32% on `type2`. Its host-side layout build also has the highest peak,
+  14% above `pairs`' on `type2`. `coded`, for comparison, is 21% below `pairs` on `type2`.
+- **Recommendation**: enable it only where pairs per state are high: on `type1` its +16% memory buys 1.2–1.25×
+  end to end, on `type2` its +32% buys 3.2–3.7×.
 
 **Ruled out, read from jax 0.12.1's source:**
 
