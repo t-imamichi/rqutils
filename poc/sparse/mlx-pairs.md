@@ -796,10 +796,11 @@ no copy and no `pure_callback` round trip.** The handler is `MetalPairs` in `met
 
 - **The kernel is `mlx_fixed.DEVICE_SOURCE`, unchanged.** It is compiled from the same strings with a Metal
   signature around it, for widths 1 and 2. So on a complex vector it should be bit-identical to the `device` arm.
-- **A float64 vector runs a real variant.** It reads half the words and only the factors' real parts. `type1`
-  and `type2` solve on real vectors, so this halves the matvec's vector traffic against `device`, which
-  converted to complex. The result is the complex product's real part. It is bit-identical whenever the
-  factors are real, as they are here, since the dropped terms are skipped below any row's exponent.
+- **A float64 vector runs a real variant.** It reads half the words and only the factors' real parts, so the
+  result is the complex product's real part. It is bit-identical to it whenever the factors are real, since
+  the dropped terms are skipped below any row's exponent. **No solve here uses it**: both fixtures' factors are
+  complex128 (`0.5i` on `type1`, `−0.5+0.5i` on `type2`, `poc/sparse/prune.md` §1), so the solver's vectors are
+  complex. A draft of this section said they were real.
 - **The operator is copied once per solve into Metal buffers**, timed in `build`. Loading clears the
   wrapped-buffer cache, so pages pinned by one solve are held until the next load and no longer.
 - **A buffer that does not start on a page is widened to the pages it lies in.** Inside the solver's loop the
@@ -834,10 +835,11 @@ on `type2`. That shows the driver works, not that the Metal source compiles: no 
 
 - **`type1` `2^24` is at 1.56×, near §17's 1.69× ceiling for removing the host traffic.** The traffic is gone.
   What is left is the solver's CPU work, `rest` at 21.6 s, and the matvec, `submit` at 6.0 s.
-- **The real variant halved the width-1 matvec on `type1`**: 6.27 ms of GPU time per launch at `2^24`, against
-  `device`'s 12.71 ms host-timed. It did not help `type2`'s, whose 4.7 entries per state make the kernel
-  arithmetic-bound: 38.8 ms GPU against 37.0 host-timed at `2^24`, and 74.1 against 65.0 at width 2. Why `ffi`'s
-  kernel is slower there is unmeasured. Candidates are `N` as a runtime constant where MLX compiles it in, and
+- **Kernel times are not comparable across the two arms**: `ffi` reports the GPU's own time, `device` its
+  host-timed launch, upload and wait included. A draft credited the gap on `type1` (6.27 against 12.71 ms at
+  `2^24`) to the real variant, which never ran. On `type2` `ffi`'s GPU time is above `device`'s host-timed one:
+  38.8 against 37.0 ms at `2^24`, and 74.1 against 65.0 at width 2, so its kernel is the slower. Why is
+  unmeasured. Candidates are `N` as a runtime constant where MLX compiles it in, and
   XLA's 16 KiB pages behind a random gather where MLX's buffers may use larger ones.
 - **Input buffers hit the cache on all but 3 calls; output buffers on only 65**, the same count at every
   fixture. Every miss pays the page mapping inside `submit`: `submit` exceeds GPU time by 1.3 s at `type1`
@@ -955,7 +957,8 @@ arm is selected.
 | flag | default | meaning |
 | --- | --- | --- |
 | `--num-qubits`, `--patterns`, `--delta`, `--log2-sizes` | 60, `type1 type2`, 0.5, `17 21` | the fixture, as above |
-| `--arms` | `pairs fixed aligned device reuse ffi` | the library's `"pairs"`; the solver with the global-scale, exponent-aligned, or device-converting kernel, the last with and without buffer reuse, or as a `jax.ffi` call (§19) |
+| `--arms` | `pairs fixed aligned device reuse ffi cpu` | the library's `"pairs"`; the solver with the global-scale, exponent-aligned, or device-converting kernel, the last with and without buffer reuse, or as a `jax.ffi` call (§19); or the row layout as a native CPU `jax.ffi` call (§20) |
+| `--cpu-threads` | 0 | the `cpu` arm's threads; 0 uses every hardware thread |
 | `--repeats` | 3 | timed solves per arm, alternating, after one untimed warm-up solve each |
 | `--oracle-log2` | 14 | largest size checked against `hproj` + `eigsh` |
 
@@ -977,7 +980,8 @@ arm is selected.
 | `--widths` | `1 2` | columns per call |
 | `--rounds`, `--warmup`, `--inner` | 25, 3, 5 | as `mlx_pairs.py` |
 
-`metal_build.py` builds the library both scripts load into the temp directory, keyed by a hash of
+`cpu_pairs.py` (§20) builds `cpu_ffi/cpu_pairs.cc` the same way, through `ffi_build.py`, which
+`metal_build.py` also uses. `metal_build.py` builds the library both scripts load into the temp directory, keyed by a hash of
 `metal_ffi/metal_ffi.mm` and jaxlib's FFI headers' path, so editing the source rebuilds it. `mlx_solve.py`'s
 `ffi` arm needs no mlx; without it the check skips `DeviceMatvec`.
 

@@ -17,12 +17,19 @@ Arms (``--arms``), one solve each per repeat, alternating:
   uncopied (``DeviceMatvec(reuse=True)``). Device arms also split ``kernel`` by launch width;
 * ``ffi``     -- ``device``'s kernel as a ``jax.ffi`` call on XLA's own buffers (``metal_pairs.py``), no
   ``pure_callback``. Its solve splits into the handler's ``wrap`` (the cache lookups), ``submit`` (submit to
-  complete) and ``other``, and its width lines give the GPU's own time. Needs no mlx.
+  complete) and ``other``, and its width lines give the GPU's own time. Needs no mlx;
+* ``cpu``     -- the same row layout as a native float64 CPU ``jax.ffi`` call on a thread pool
+  (``cpu_pairs.py``, ``--cpu-threads``): no GPU, no emulation. Its width lines time the whole handler call;
+* ``lean``    -- ``cpu`` storing a source and an X group per entry, its factor recomputed from the state bits,
+  and reading the diagonal and the states from the solve (``cpu_pairs.LeanOperator``). Built without
+  ``_sparse_operator``: the search, the zero filter and the layout.
 
-Before timing, ``ffi`` is checked on the fixture's operator against a scipy matvec, in ulps of each row's
+Before timing, each FFI arm is checked on the fixture's operator against a scipy matvec, in ulps of each row's
 ``sum |term|``, for real and complex vectors of widths 1-3; its real variant against its complex one's real
 part, a width-2 call on columns ``2^30`` apart against each column alone, and, when mlx is present,
-``DeviceMatvec``, all bit for bit.
+``DeviceMatvec`` (``ffi`` only), all bit for bit. The check also times the arm's matvec against the
+library's ``_apply_pairs``, jitted, at widths 1 and 2 on vectors of the solve's dtype, and reports each
+operator's bytes per state.
 
 Both build the same operator (``_sparse_operator``) and run the same check (``_sparse_residual``, the
 host recomputation ``sqd`` runs, which reads none of the operator, then ``_checked_eigval``), so an arm
@@ -34,7 +41,7 @@ own work plus the callback's dispatch.
 
 Run: uv run --with mlx python poc/sparse/mlx_solve.py [--patterns type1 type2] [--log2-sizes 17 21]
      [--repeats 3] [--arms pairs fixed aligned device reuse ffi] [--oracle-log2 14]
-     (``ffi`` alone needs no mlx: uv run python poc/sparse/mlx_solve.py --arms pairs ffi)
+     [--cpu-threads 0] (``ffi`` and ``cpu`` need no mlx: uv run python poc/sparse/mlx_solve.py --arms pairs cpu)
 """
 
 import argparse
@@ -61,15 +68,22 @@ import rqutils.sqd._solve as solve_mod
 from rqutils.paulis.symplectic import PauliSumXZ
 from rqutils.sqd import Matvec, hproj, uniquify_states
 from rqutils.sqd._core import _checked_eigval, _sqd_inputs
+from rqutils.sqd._diagonal import get_diagonal
 from rqutils.sqd._solve import _solve
-from rqutils.sqd._sparse import _group_pairs, _run_sparse, _sparse_operator, _sparse_residual
+from rqutils.sqd._sparse import (
+    _apply_pairs,
+    _group_pairs,
+    _run_sparse,
+    _sparse_operator,
+    _sparse_residual,
+)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--num-qubits", type=int, default=60)
 parser.add_argument("--patterns", nargs="+", default=["type1", "type2"])
 parser.add_argument("--delta", type=float, default=0.5)
 parser.add_argument("--log2-sizes", type=int, nargs="+", default=[17, 21])
-ARMS = ["pairs", "fixed", "aligned", "device", "reuse", "ffi"]
+ARMS = ["pairs", "fixed", "aligned", "device", "reuse", "ffi", "cpu", "lean"]
 parser.add_argument("--arms", nargs="+", default=ARMS, choices=ARMS)
 parser.add_argument(
     "--repeats", type=int, default=3, help="timed solves per arm, after one warm-up"
@@ -77,16 +91,23 @@ parser.add_argument(
 parser.add_argument(
     "--oracle-log2", type=int, default=14, help="largest size checked against hproj"
 )
+parser.add_argument(
+    "--cpu-threads", type=int, default=0, help="the cpu arm's threads; 0 uses every hardware thread"
+)
 options = parser.parse_args()
 
-MLX_ARMS = set(options.arms) - {"pairs", "ffi"}
+MLX_ARMS = set(options.arms) - {"pairs", "ffi", "cpu", "lean"}
 mlx_fixed = importlib.import_module("mlx_fixed")  # poc/sparse/, the script's directory
 if mlx_fixed.mx is not None:
     mlx_fixed.mx.set_default_device(mlx_fixed.mx.gpu)
 elif MLX_ARMS:
     raise SystemExit(f"arms {sorted(MLX_ARMS)} need mlx: uv run --with mlx python ...")
-if "ffi" in options.arms:
-    metal_pairs = importlib.import_module("metal_pairs")
+#: The FFI arms' modules, each with ``Operator``, ``apply`` and ``STATS``; imported only when selected.
+FFI = {
+    arm: importlib.import_module(name)
+    for arm, name in (("ffi", "metal_pairs"), ("cpu", "cpu_pairs"), ("lean", "cpu_pairs"))
+    if arm in options.arms
+}
 
 #: ``sqd``'s defaults, which both arms use and ``_checked_eigval`` checks against.
 TOLS = {"maxiter": 1000, "atol": 0.0, "rtol": None, "prefilter": (32, 2)}
@@ -119,10 +140,21 @@ def apply_callback(vec, d0):
 def apply_ffi(vec, d0):
     """``_solve``'s ``apply`` for the ``ffi`` arm: the handler applies the operator last loaded."""
     del d0
-    return metal_pairs.apply(vec)
+    return FFI["ffi"].apply(vec)
 
 
-def make_run(apply):
+def apply_cpu(vec, d0):
+    """``_solve``'s ``apply`` for the ``cpu`` arm."""
+    del d0
+    return FFI["cpu"].apply(vec)
+
+
+def apply_lean(vec, d0, states_u):
+    """``_solve``'s ``apply`` for the ``lean`` arm: ``d0`` and the states ride in ``args``."""
+    return FFI["lean"].apply_lean(vec, d0, states_u)
+
+
+def make_run(apply, with_states=False):
     """``_run_sparse`` single-device, jitted, with ``apply`` as the operator."""
 
     @jax.jit(static_argnames=["maxiter", "prefilter"])
@@ -131,7 +163,7 @@ def make_run(apply):
             hamiltonian,
             states_u,
             apply,
-            (d0,),
+            (d0, states_u) if with_states else (d0,),
             lambda: d0,
             None,
             None,
@@ -147,7 +179,12 @@ def make_run(apply):
     return run
 
 
-RUN = {"callback": make_run(apply_callback), "ffi": make_run(apply_ffi)}
+RUN = {
+    "callback": make_run(apply_callback),
+    "ffi": make_run(apply_ffi),
+    "cpu": make_run(apply_cpu),
+    "lean": make_run(apply_lean, with_states=True),
+}
 
 
 def fixture(pattern, log2):
@@ -168,11 +205,39 @@ def ulps(got, ref, scale):
     return float(np.max(np.abs(got - ref) / (np.spacing(np.maximum(scale, 1e-300)))))
 
 
-def ffi_check(ham, states):
-    """The ``ffi`` matvec on this fixture's operator against scipy, its own complex variant and ``DeviceMatvec``."""
+def load(arm, op, ham=None, states_u=None, pairs=None):
+    """The FFI arm's operator, loaded into its handler; ``lean`` builds from ``pairs`` instead of ``op``."""
+    if arm == "lean":
+        return FFI[arm].LeanOperator(ham, states_u, pairs, threads=options.cpu_threads)
+    if arm == "cpu":
+        return FFI[arm].Operator(op, threads=options.cpu_threads)
+    return FFI[arm].Operator(op)
+
+
+def diagonal(ham, states_u):
+    """``d0`` as ``_sparse_operator`` builds it, for the ``lean`` arm, which builds no entry arrays."""
+    if int(ham.identity_first):
+        return get_diagonal(jnp.asarray(ham.z)[0], jnp.asarray(ham.c)[0], states_u)
+    return jnp.zeros(states_u.shape[0], jnp.asarray(ham.c).dtype)
+
+
+def best_ms(fn, *args, trials=7):
+    jax.block_until_ready(fn(*args))
+    times = []
+    for _ in range(trials):
+        t0 = time.perf_counter()
+        jax.block_until_ready(fn(*args))
+        times.append(time.perf_counter() - t0)
+    return 1e3 * min(times)
+
+
+def ffi_check(ham, states, arm):
+    """An FFI arm's matvec on this fixture's operator against scipy, its own variants and ``DeviceMatvec``."""
     ham, states_p, size = _sqd_inputs(ham, states, None, False, Matvec.PAIRS, 0.0, None, (32, 2))
     states_u = uniquify_states(states_p, size)
-    op = entries(_sparse_operator(ham, states_u, _group_pairs(ham, states_u)))
+    pairs = _group_pairs(ham, states_u)
+    library = _sparse_operator(ham, states_u, pairs)
+    op = entries(library)
     d0, i, j, d = op
     n = len(d0)
     a = scipy.sparse.coo_array(
@@ -183,11 +248,20 @@ def ffi_check(ham, states):
         shape=(n, n),
     ).tocsr()
     absa = abs(a)
-    loaded = metal_pairs.Operator(op)
-    device = mlx_fixed.DeviceMatvec(op) if mlx_fixed.mx is not None else None
+    loaded = load(arm, op, ham, states_u, pairs)
+    device = mlx_fixed.DeviceMatvec(op) if arm == "ffi" and mlx_fixed.mx is not None else None
     rng = np.random.default_rng(5)
+    real_factors = not np.any(d.imag) and not np.any(
+        d0.imag
+    )  # else the real variant has no complex twin
     worst, same_real, same_width, same_device = 0.0, True, True, device is not None
-    matvec = jax.jit(metal_pairs.apply)
+    if arm == "lean":
+        lean_mv, d0j = jax.jit(FFI[arm].apply_lean), library[0]
+
+        def matvec(v):  # the arrays as arguments, never closed over by the jitted function
+            return lean_mv(v, d0j, states_u)
+    else:
+        matvec = jax.jit(FFI[arm].apply)
     for width in (1, 2, 3):
         vc = rng.standard_normal((width, n)) + 1j * rng.standard_normal((width, n))
         yc = np.asarray(matvec(jnp.asarray(vc)))
@@ -197,7 +271,7 @@ def ffi_check(ham, states):
             worst, ulps(yc.real, (a @ vc.T).T.real, scale), ulps(yc.imag, (a @ vc.T).T.imag, scale)
         )
         worst = max(worst, ulps(yr, (a @ vc.real.T).T.real, (absa @ np.abs(vc.real).T).T))
-        if not np.any(d.imag) and not np.any(d0.imag):
+        if real_factors:
             ycr = np.asarray(matvec(jnp.asarray(vc.real.astype(np.complex128))))
             same_real &= np.array_equal(
                 yr.view(np.uint64), np.ascontiguousarray(ycr.real).view(np.uint64)
@@ -215,12 +289,38 @@ def ffi_check(ham, states):
                 yc.view(np.uint64), np.asarray(device(vc)).view(np.uint64)
             )
     stats = loaded.stats()
+    pairs_mv = jax.jit(_apply_pairs)
+    times = []
+    for width in (1, 2):
+        shape = (width, n) if width > 1 else (n,)
+        v = rng.standard_normal(shape)
+        if np.iscomplexobj(d) or np.iscomplexobj(
+            d0
+        ):  # the solve's dtype: a real v runs the real variant
+            v = v + 1j * rng.standard_normal(shape)
+        times.append((best_ms(pairs_mv, jnp.asarray(v), *library), best_ms(matvec, jnp.asarray(v))))
+    extra = (
+        f"wraps widened to whole pages {stats['rounded']:.0f}, copied {stats['copied']:.0f}"
+        if arm == "ffi"
+        else f"{stats['threads']:.0f} threads"
+    )
+    lib_bytes = sum(np.asarray(a).nbytes for a in library[1:]) / n
+    extra += (
+        f"; operator {getattr(loaded, 'bytes', float('nan')) / n:.1f} B/state against pairs'"
+        f" {lib_bytes:.1f} (both read a diagonal of {np.asarray(library[0]).itemsize} B/state)"
+    )
     print(
-        f"  ffi check: worst {worst:.2f} ulp of the row's sum |term| against scipy over widths 1-3;"
-        f" real variant {'bit-identical to' if same_real else 'DIFFERS from'} the complex one's real part;"
+        f"  {arm} matvec, best ms: width 1 pairs {times[0][0]:.2f} / {arm} {times[0][1]:.2f}"
+        f" ({times[0][0] / times[0][1]:.2f}x), width 2 pairs {times[1][0]:.2f} / {arm} {times[1][1]:.2f}"
+        f" ({times[1][0] / times[1][1]:.2f}x)",
+        flush=True,
+    )
+    print(
+        f"  {arm} check: worst {worst:.2f} ulp of the row's sum |term| against scipy over widths 1-3;"
+        f" real variant {'not compared (complex factors)' if not real_factors else 'bit-identical to the complex one' if same_real else 'DIFFERS from the complex one'};"
         f" width-2 columns 2^30 apart {'each bit-identical to width 1' if same_width else 'DIFFER from width 1'};"
-        f" DeviceMatvec {'not run (no mlx)' if device is None else 'bit-identical' if same_device else 'DIFFERS'};"
-        f" wraps widened to whole pages {stats['rounded']:.0f}, copied {stats['copied']:.0f}",
+        f" DeviceMatvec {'not run' if device is None else 'bit-identical' if same_device else 'DIFFERS'};"
+        f" {extra}",
         flush=True,
     )
 
@@ -231,10 +331,16 @@ def staged(ham, states, arm):
     t0 = time.perf_counter()
     states_u = jax.block_until_ready(uniquify_states(states_p, size))
     pairs = _group_pairs(ham, states_u)  # one search for the build and the check, as sqd
-    operator = jax.block_until_ready(_sparse_operator(ham, states_u, pairs))
-    if arm == "ffi":
+    if arm == "lean":  # no entry arrays: the diagonal, then the handler's own layout
+        operator = (jax.block_until_ready(diagonal(ham, states_u)),)
+        HOST[:] = [load(arm, None, ham, states_u, pairs)]
+    else:
+        operator = jax.block_until_ready(_sparse_operator(ham, states_u, pairs))
+    if arm == "lean":
+        pass
+    elif arm in FFI:
         op = entries(operator)
-        HOST[:] = [metal_pairs.Operator(op)]
+        HOST[:] = [load(arm, op)]
         operator = (jnp.asarray(op[0]),)
     elif arm != "pairs":
         op = entries(operator)
@@ -244,7 +350,7 @@ def staged(ham, states, arm):
         operator = (jnp.asarray(op[0]),)
     t1 = time.perf_counter()
     if arm != "pairs":
-        result = RUN["ffi" if arm == "ffi" else "callback"](ham, states_u, operator[0], **TOLS)
+        result = RUN[arm if arm in FFI else "callback"](ham, states_u, operator[0], **TOLS)
     else:
         result = _run_sparse(ham, states_u, operator, size, True, **TOLS)
     result = jax.block_until_ready(result)
@@ -268,7 +374,7 @@ def staged(ham, states, arm):
         stages["parts"] = list(seconds)
         if arm == "ffi":
             s = HOST[0].stats()
-            stages |= {k: s[k] for k in metal_pairs.STATS[11:]}  # the cache's counts onwards
+            stages |= {k: s[k] for k in FFI["ffi"].STATS[11:]}  # the cache's counts onwards
         for width, (calls, seconds) in getattr(HOST[0], "widths", {}).items():
             stages[f"calls{width}"], stages[f"kernel{width}"] = calls, seconds
     return eigval, ITERATIONS[-1], stages
@@ -281,8 +387,8 @@ def measure(pattern, log2):
     if log2 <= options.oracle_log2:
         oracle = float(eigsh(hproj(ham, states), k=1, which="SA", return_eigenvectors=False)[0])
         print(f"  oracle (hproj + eigsh) {oracle:.12f}", flush=True)
-    if "ffi" in options.arms:
-        ffi_check(ham, states)
+    for arm in FFI:
+        ffi_check(ham, states, arm)
     runs = {arm: [] for arm in options.arms}
     for arm in options.arms:  # warm-up: compile, and the first Metal kernel build
         staged(ham, states, arm)
