@@ -1,17 +1,16 @@
-"""The ``"pairs"`` matvec in ``mlx_fixed.row_layout``'s row layout as a native CPU ``jax.ffi`` call, for ``mlx_solve.py``.
+"""The ``"pairs"`` matvec by row (``rows.layout``) as a native CPU ``jax.ffi`` call, for ``rows_solve.py``.
 
 The library's ``"pairs"`` matvec scatters every pair into both endpoints, which XLA's CPU runs far below memory
-speed. In the row layout each row gathers its own entries, both directions of every pair and its diagonal, so
-rows are independent: ``cpu_ffi/cpu_pairs.cc`` runs them in blocks on a thread pool, in native float64, with
-no copy of XLA's buffers. A float64 vector reads only the factors' real parts. :class:`Operator` copies the
-operator into the handler once per solve. ``poc/sparse/mlx-pairs.md`` §20.
+speed. By row, each row gathers its own entries, so rows are independent: ``cpu_ffi/cpu_pairs.cc`` runs them in
+blocks on a thread pool, in native float64, with no copy of XLA's buffers. A float64 vector reads only the
+factors' real parts. :class:`Operator` copies the layout into the handler once per solve.
 
 :class:`LeanOperator` stores 5 B per entry instead of 20, a source index and an X-group id, and the row
-pointers. The handler lays the pairs out by row itself. Each factor is recomputed per matvec from the row's packed
-state and the group's Z terms, and the
-diagonal and the states are the solve's own arrays, passed to :func:`apply_lean`. §21. With ``codes``, each
-entry's group is replaced by a 1 B index into the operator's distinct factors (2 B past 256), so the matvec
-reads neither states nor Z terms; ``prefetch`` prefetches ``x`` that many entries ahead. §22.
+pointers; the handler lays the pairs out itself. Each factor is recomputed per matvec from the row's packed
+state and the group's Z terms, and the diagonal and the states are the solve's own arrays, passed to
+:func:`apply_lean`. With ``codes``, each entry's group is replaced by a 1 B index into the operator's distinct
+factors (2 B past 256), so the matvec reads neither states nor Z terms; ``prefetch`` prefetches ``x`` that many
+entries ahead. ``poc/sparse/cpu-kernels.md`` §1–§3.
 """
 
 import ctypes
@@ -19,7 +18,6 @@ import os
 
 import jax
 import jax.numpy as jnp
-import mlx_fixed
 import numpy as np
 from ffi_build import build
 
@@ -68,20 +66,20 @@ def apply(vec):
 
 
 class Operator:
-    """``op = (d0, i, j, d)``, the library's ``"pairs"`` entries, loaded as the handler's operator.
+    """``layout = (d0, indptr, src, f)`` (``rows.layout``), loaded as the handler's operator.
 
     ``threads <= 0`` uses every hardware thread. :attr:`bytes` counts the handler's copy, the only one kept.
-    :attr:`seconds`, :attr:`columns` and :attr:`widths` read the handler's stats since this load, as the MLX
-    arms report; a width's seconds are the whole handler call. :attr:`codes` is 0: no factor codes.
+    :attr:`seconds`, :attr:`columns` and :attr:`widths` read the handler's stats since this load; a width's
+    seconds are the whole handler call. :attr:`codes` is 0: no factor codes.
     """
 
     _stats = LIB.CpuPairsStats
     codes = 0
 
-    def __init__(self, op, threads=0):
-        self.n = len(op[0])
-        start, degree, src, f = mlx_fixed.row_layout(*op)
-        start = np.append(start, start[-1] + degree[-1]).astype(np.int32)
+    def __init__(self, layout, threads=0):
+        _, indptr, src, f = layout
+        self.n = len(indptr) - 1
+        start = indptr.astype(np.int32)
         fr, fi = np.ascontiguousarray(f.real), np.ascontiguousarray(f.imag)
         status = LIB.CpuPairsLoad(
             self.n,

@@ -2433,10 +2433,17 @@ imaginary parts on CUDA only: GH200 2.5–17.9× per iteration, no temp cost, ev
 
 ### sqd `"pairs"` on an Apple GPU: 2.9–3.6× the CPU end to end on `type2` (2026-12-19)
 
-M5 Max: `ground_locg` unchanged, its matvec an exponent-aligned integer Metal kernel (float64-class, checks pass):
-`type2` `2^21`–`2^24` solve 4.0–5.5×, end to end 2.9–3.6×; `type1` 1.56× solve at `2^24` as a `jax.ffi` call. The
-same row layout as a native CPU `jax.ffi` call matches it with no GPU (1.4–1.6× / 5.2–6.2× solve); recomputed or
-table-coded factors cut the operator to 0.42–0.77× `pairs`' at 1.4–1.8× / 4.3–6.3×. `poc/sparse/mlx-pairs.md` §9–§23
+M5 Max: an exponent-aligned integer Metal kernel (float64-class) as `ground_locg`'s matvec, a `jax.ffi` call on
+XLA's own buffers: `type2` `2^21`–`2^24` solve 4.6–5.3×, end to end 3.2–3.7× (the heading's 2.9–3.6× was the
+earlier `pure_callback` form); `type1` 1.1–1.6× solve. Not worth shipping: the same row layout as a
+native CPU handler matches it without a GPU. `poc/sparse/apple-gpu.md` §4
+
+### sqd `"pairs"` by row on a CPU: `BCSR` 1.3× / 4.6–5.0× the solve, 11–15× `"tables"` (2026-12-22)
+
+M5 Max, n=60 `xxz`, `2^21`–`2^24`: the row layout (gathers, no scatter) in `jax.experimental.sparse.BCSR` solves
+1.32–1.33× / 4.62–4.96× `"pairs"` (`type1` / `type2`) at +16–32% solve memory, and beats `"tables"` 11–15× at
+0.22–0.23× its memory; threaded C++ handlers reach 1.5–1.6× / 5.6–6.3×, `coded` below `"pairs"`' memory. A direct,
+sort-free build is level with `"pairs"`'. Spinchain's n=30 `"tables"` win is untested against it. `poc/sparse/cpu-kernels.md` §4, §6
 
 ## Warm starts, collectives and the eigenpair check (2026-09)
 

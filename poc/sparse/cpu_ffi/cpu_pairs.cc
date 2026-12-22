@@ -1,9 +1,9 @@
 // XLA FFI handlers applying the "pairs" operator row by row on the CPU, for poc/sparse/cpu_pairs.py: native
 // float64, one pass over each row's entries for up to two columns, rows in blocks pulled by a persistent thread
-// pool. No scatter, so no write conflicts. CpuPairs stores mlx_fixed.py's row layout, a factor per entry;
+// pool. No scatter, so no write conflicts. CpuPairs stores rows.py's layout, a factor per entry;
 // CpuPairsLean stores a source and an X group per entry and recomputes the factor from the row's state bits,
 // reading the diagonal and the states from the solve's own arrays, or, coded, a 1-2 B index into the distinct
-// factors. poc/sparse/mlx-pairs.md, sections 20-22.
+// factors. poc/sparse/cpu-kernels.md, sections 1-3.
 
 #include <algorithm>
 #include <atomic>

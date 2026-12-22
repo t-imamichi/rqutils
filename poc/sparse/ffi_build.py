@@ -1,4 +1,4 @@
-"""Builds a ``jax.ffi`` handler library from one source file, for ``metal_build.py`` and ``cpu_pairs.py``.
+"""Builds a ``jax.ffi`` handler library from one source file, for ``metal_pairs.py`` and ``cpu_pairs.py``.
 
 Compiled with ``clang++`` (the Xcode command-line tools' on macOS) into the temp directory, keyed by a hash of
 the source, the flags, and jaxlib's version and FFI headers' location, so a new revision rebuilds and an old one is reused.
