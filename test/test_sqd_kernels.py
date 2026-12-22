@@ -1050,6 +1050,9 @@ class TestBcsrKernel:
         with pytest.raises(ValueError, match="40 entries"):
             bcsr_operator_of(h, states, 16)
 
+    @pytest.mark.skipif(
+        jax.default_backend() != "cpu", reason="jaxlib's CSR call is the CPU lowering"
+    )
     @pytest.mark.parametrize("kind", ["real", "none_real"])
     def test_lowers_to_jaxlib_csr_kernel(self, kind):
         """The speed is jaxlib's CSR call (``poc/sparse/cpu-kernels.md`` §4); a data dtype unlike the vector's

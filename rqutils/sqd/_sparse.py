@@ -416,7 +416,8 @@ def _bcsr_operator(
     chunks = (jnp.asarray(a.reshape(-1, chunk)) for a in (i, j, g))
     factors = np.asarray(_entry_factors(*chunks, z, c, states_u, kmax)).ravel()
     keep = factors != 0  # also drops the padding
-    edges = np.concatenate([[0], np.cumsum(keep)])[np.cumsum([0, *sizes])]  # kept, per group
+    bounds = np.cumsum([0, *sizes])
+    edges = np.cumsum([0, *(np.count_nonzero(keep[a:b]) for a, b in itertools.pairwise(bounds))])
     i, j, f = i[keep], j[keep], factors[keep]
     del g, factors, keep
     stored = 2 * len(i) + size
