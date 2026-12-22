@@ -93,15 +93,15 @@ def _words(rows: np.ndarray) -> np.ndarray:
     return np.pad(rows, ((0, 0), (-rows.shape[1] % 8, 0))).view(">u8").astype(np.uint64)
 
 
-def _host_sources[T](
-    x: np.ndarray, states_u: StateList, reduce: Callable[[np.ndarray], T]
-) -> Iterator[T]:
-    """Per X signature, in order, ``reduce`` of :func:`get_xsource`'s int32 sources, one group a thread.
+def _search_pairs(x: np.ndarray, states_u: StateList) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Per X signature, in order, the ``(i, j)`` with ``j > i`` that :func:`get_xsource` finds.
 
-    Folds each row's words, MSW-first, into its rank among the states' sorted rows: ``(rank << 32) |
-    word rank`` stays in uint64 while both are below :math:`2^{31}`. A state's rank is its row index;
-    any other target gets some index, which the word comparison rejects. Fillers sort last and never
-    pair, so only real rows are searched. ``reduce`` runs in the thread; one window of groups is live.
+    Rows are lex-sorted, so ``j > i`` exactly where row ``i`` has a 0 at the highest bit the signature
+    flips, and only those rows are searched (the triangle test of arXiv:2603.18731, section 3.3.1).
+
+    Each row's words fold, MSW-first, into its rank among the sorted rows: ``(rank << 32) | word
+    rank`` stays in uint64 while both are below :math:`2^{31}`, and the word comparison rejects a
+    target that is not a state. Fillers sort last and never pair, so only real rows are searched.
     """
     host = np.asarray(states_u)
     real = len(host) - int(np.count_nonzero(_is_filler(host)))
@@ -124,40 +124,37 @@ def _host_sources[T](
         levels.append((values, pairs))
         own.append(inverse)
     values = [first, *(v for v, _ in levels)]
+    none = np.zeros(0, np.int32)
 
     def one(xw):
-        xsource = np.full(len(host), -1, np.int32)
-        for lo in range(0, real, _SEARCH_ROWS):
-            target = words[lo : lo + _SEARCH_ROWS] ^ xw
-            rows = slice(lo, lo + len(target))
+        flipped = np.flatnonzero(xw)
+        if not flipped.size:  # the identity pairs nothing
+            return none, none
+        k = int(flipped[0])
+        top = np.uint64(1 << (int(xw[k]).bit_length() - 1))
+        upper = np.flatnonzero((words[:, k] & top) == 0).astype(np.int32)
+        found_i, found_j = [none], [none]
+        for lo in range(0, len(upper), _SEARCH_ROWS):
+            rows = upper[lo : lo + _SEARCH_ROWS]
+            target = words[rows] ^ xw
             ranks = [
-                own[k][rows] if xw[k] == 0 else np.searchsorted(v, target[:, k])
-                for k, v in enumerate(values)
+                own[q][rows] if xw[q] == 0 else np.searchsorted(v, target[:, q])
+                for q, v in enumerate(values)
             ]
             rank = ranks[0]
             for (_, pairs), word in zip(levels, ranks[1:], strict=True):
                 rank = np.searchsorted(pairs, pack(rank, word))
             j = np.minimum(rank, real - 1).astype(np.int32)
             hit = np.all(words[j] == target, axis=1)
-            xsource[lo : lo + len(target)][hit] = j[hit]
-        return reduce(xsource)
+            found_i.append(rows[hit])
+            found_j.append(j[hit])
+        return np.concatenate(found_i), np.concatenate(found_j)
 
     # np.searchsorted releases the GIL, so threads scale where the jitted search runs on one core.
     # buffersize bounds the groups in flight or unread, with no barrier waiting on the slowest.
     workers = os.cpu_count() or 1
     with ThreadPoolExecutor(workers) as pool:
-        yield from pool.map(one, _words(np.asarray(x)), buffersize=workers)
-
-
-def _search_pairs(x: np.ndarray, states_u: StateList) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Per X signature, the ``(i, j)`` with ``j > i`` that :func:`get_xsource` finds."""
-    rows = np.arange(states_u.shape[0], dtype=np.int32)
-
-    def pairs(j):
-        keep = j > rows  # each pair once; absent sources (-1) and fillers drop
-        return rows[keep], j[keep]
-
-    return list(_host_sources(x, states_u, pairs))
+        return list(pool.map(one, _words(np.asarray(x)), buffersize=workers))
 
 
 def _group_pairs(
@@ -173,7 +170,7 @@ def _group_pairs(
 def _pair_xsources(
     x: np.ndarray, states_u: StateList, pairs: dict[int, tuple[np.ndarray, np.ndarray]]
 ) -> Iterator[np.ndarray]:
-    """:func:`_host_sources`' sources per X signature, rebuilt from ``pairs`` rather than searched.
+    """:func:`get_xsource`'s sources per X signature, rebuilt from ``pairs`` rather than searched.
 
     XOR is an involution, so ``(i, j)`` gives both ``xsource[i] = j`` and ``xsource[j] = i``; the
     identity group, the one :func:`_group_pairs` skips, maps each real row to itself.

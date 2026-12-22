@@ -37,7 +37,6 @@ from rqutils.sqd._sparse import (
     _bcsr_operator,
     _chunk,
     _group_pairs,
-    _host_sources,
     _padded,
     _pair_xsources,
     _search_pairs,
@@ -1238,7 +1237,8 @@ class TestSearchPairs:
     """``_search_pairs``, the sparse builders' host search, returns ``get_xsource``'s pairs.
 
     The rank fold sends a target absent from the subspace to some row, so it is exact only through the
-    word comparison that rejects that row; one, two and three words per state.
+    word comparison that rejects that row; one, two and three words per state. Only rows below their
+    target are searched, so a triangle test keyed on the wrong bit, side or word drops or adds pairs.
     """
 
     @pytest.mark.parametrize("num_qubits", [40, 100, 140])
@@ -1270,7 +1270,7 @@ class TestSearchPairs:
         """The check rebuilds each group's sources from the build's pairs instead of searching again.
 
         Both directions come from one pair, and an identity group maps a real row to itself and a
-        filler to -1; dropping either leaves a source array the search would not have returned.
+        filler to -1; dropping either leaves a source array ``get_xsource`` would not have returned.
         """
         rng = np.random.default_rng(num_qubits + 1)
         hops = ["I" * k + "XX" + "I" * (num_qubits - k - 2) for k in (0, num_qubits // 2)]
@@ -1284,7 +1284,9 @@ class TestSearchPairs:
         pairs = _group_pairs(h, states_u)
         assert sum(len(i) for i, _ in pairs.values()) > 0, "the fixture must exercise a pair"
         rebuilt = list(_pair_xsources(h.x, states_u, pairs))
-        searched = list(_host_sources(h.x, states_u, lambda j: j))
+        searched = [np.array(get_xsource(x, states_u)) for x in h.x]
+        for sources in searched:  # get_xsource pairs identical fillers; the build never does
+            sources[len(packed) :] = -1
         assert len(rebuilt) == len(searched) == h.x.shape[0]
         for g, (a, b) in enumerate(zip(rebuilt, searched, strict=True)):
             assert a.dtype == b.dtype and np.array_equal(a, b), f"group {g}"

@@ -2445,6 +2445,13 @@ M5 Max, n=60 `xxz`, `2^21`–`2^24`: the row layout (gathers, no scatter) in `ja
 0.22–0.23× its memory; threaded C++ handlers reach 1.5–1.6× / 5.6–6.3×, `coded` below `"pairs"`' memory. A direct,
 sort-free build is level with `"pairs"`'. Spinchain's n=30 `"tables"` win is untested against it. `poc/sparse/cpu-kernels.md` §4, §6
 
+### sqd sparse builds: the triangle test halves the search, 1.01–1.02× per solve (2026-12-23)
+
+M5 Max, n=60 `xxz`: `_search_pairs` searches only rows whose highest flipped bit is 0 (Fulqrum, arXiv:2603.18731
+§3.3.1), bit-identical pairs at 1–3 words, 1.69–1.72× on the search at `2^21` but 1.01–1.02× through `sqd`;
+`_host_sources` is folded into it. A one-matvec check against `"onthefly"` at n=100, `2^23` agrees to 1.6e-15 and catches a
+dropped search block the suite cannot. `poc/sparse/triangle.md` §2, §3
+
 ## Warm starts, collectives and the eigenpair check (2026-09)
 
 ### Warm-starting the growing subspace: four hypotheses eliminated, and the fixture gate is the result (2026-09-17)
