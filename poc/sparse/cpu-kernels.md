@@ -7,7 +7,7 @@
 on 2026-12-22 with the machine loaded by other work (load average 7–13), so `"pairs"`' own matvec ran 1.5× slower
 than on a quiet run and the ratios against it are high; compare within a table. The `2^24` numbers are from
 2026-12-20, under load average 4–8, by the scripts these replaced (`mlx_solve.py`, `mlx_fixed.py` and
-uncommitted scratch scripts; §1's ran on a quiet machine), at `d9068de` beside the dated record (`poc/sparse/mlx-pairs.md`).
+uncommitted scratch scripts; §1's ran on a quiet machine), at `3cf39e8` beside the dated record (`poc/sparse/mlx-pairs.md`).
 
 Fixture throughout: spinchain's open-XXZ `xxz` at n=60, `δ = 0.5`, Hamming-shell subspaces around both Néel
 states. `type1` has 0.4–0.5 pairs per state (`J` = 62 X groups) and `type2` about 5 (`J` = 120); both have
@@ -97,7 +97,7 @@ the Hamiltonian having few distinct factors.
   0.19–0.24× `cpu`'s operator memory.
 - **Its build is the fastest**: 0.93 against `"pairs"`' 1.37 s on `type2` `2^21`, 7.5 against 11.4 s at `2^24`.
 - **Prefetching `x` ahead** (`--cpu-prefetch`) gained about 17% of `type1`'s matvec at 16 or 64 entries and was
-  mixed on `type2`, measured under load average 12–15 (`mlx-pairs.md` §23, at `d9068de`); unsettled.
+  mixed on `type2`, measured under load average 12–15 (`mlx-pairs.md` §23, at `3cf39e8`); unsettled.
 - **Tried and dropped** (scratch scripts, not committed): a float64 copy of the diagonal halving its reads, about
   1% of a solve for +8 B/state (interleaved, 25 rounds, 16–25 wins); and codes assigned during the load instead of
   a second pass, within noise.

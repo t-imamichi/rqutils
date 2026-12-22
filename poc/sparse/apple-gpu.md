@@ -6,7 +6,7 @@
 is the user's run, at the commit cited with it. Five scripts produced §1, §2, §3's first half and §5, and are
 removed: `mlx_pairs.py` (matvec arms), `mlx_solve.py` (the `pure_callback` solves), `mlx_vecops.py` (vector
 operations), `metal_ffi.py` (the buffer-wrapping prototype and its remap test) and `mlx_fixed.py` (their
-kernels). They remain at `d9068de`, beside the dated record of every run (`poc/sparse/mlx-pairs.md`). The
+kernels). They remain at `3cf39e8`, beside the dated record of every run (`poc/sparse/mlx-pairs.md`). The
 `metal` arm is the `ffi` arm of `mlx_solve.py`, rebuilt on `rows.layout`. In that form it compiles and fails
 cleanly without a device, but has not run on a GPU.
 
