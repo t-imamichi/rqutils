@@ -132,17 +132,17 @@ cancel on aligned spins, 86% of one XXZ chain's pairs); :func:`sqd` builds it ho
 ``poc/sparse/pairs.md`` has the measurements. Under a mesh it runs term-parallel, each device a contiguous
 slice of the entries, with one all-gather and one reduce-scatter per matvec (``markdown/pairs-mesh-proposal.md``,
 section 4.1).
-``Matvec.BCSR`` stores each entry twice and so holds 2--4x ``Matvec.PAIRS``' operator, +16--32% of a whole
-solve, for 1.3x / 4.6--5.0x its solve on an XXZ chain at 0.4 / 5 pairs per state, and 11--15x
-``Matvec.TABLES`` at under a quarter of its memory (``poc/sparse/cpu-kernels.md``, sections 4 and 6). It is
-measured on CPU only: on CUDA it reaches cuSPARSE only with ``jax_bcoo_cusparse_lowering`` set. Under a mesh
-each device holds the rows of its slice of the vector, with one all-gather per matvec.
+``Matvec.BCSR`` stores each entry twice, 2--4x ``Matvec.PAIRS``' operator, and is measured on CPU only
+(``poc/sparse/cpu-kernels.md``); on CUDA it reaches cuSPARSE only with ``jax_bcoo_cusparse_lowering`` set.
+Under a mesh each device holds the rows of its slice of the vector, with one all-gather per matvec.
 
 **The source-index setup dominates the solve, so this is not a symmetric memory-for-speed dial:**
 ``Matvec.ONTHEFLY`` pays the :math:`J`-fold :func:`get_xsource` search once per matvec rather than
 once per solve, so prefer a stored kernel unless the memory genuinely will not fit (``NOTES.md``,
 "``sqd``: ``get_xsource`` setup dominates a solve"). On one device, CPU or GPU, that is ``Matvec.PAIRS``:
 3.1--4.0x ``Matvec.TABLES`` on one CPU at ``Matvec.INDICES``' memory (``poc/sparse/gpu.md``, section 9).
+On one CPU, when its memory fits, ``Matvec.BCSR`` is faster still at a few pairs per state (3.3x
+``Matvec.PAIRS`` end to end on an XXZ chain at 5) and about level at under one, where it can lose.
 Under a mesh ``Matvec.INDICES`` is the measured choice; term-parallel ``Matvec.PAIRS`` is untimed on real
 devices, and a CPU mesh may favour ``Matvec.TABLES``.
 

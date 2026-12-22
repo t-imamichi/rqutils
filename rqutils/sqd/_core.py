@@ -24,13 +24,7 @@ from rqutils.sqd._solve import (
     _residual_floor_of,
     run_sqd,
 )
-from rqutils.sqd._sparse import (
-    _bcsr_operator,
-    _group_pairs,
-    _run_sparse,
-    _sparse_operator,
-    _sparse_residual,
-)
+from rqutils.sqd._sparse import _SPARSE_KERNELS, _group_pairs, _run_sparse, _sparse_residual
 from rqutils.sqd._states import (
     _MAX_STATES,
     StateList,
@@ -329,7 +323,7 @@ def _solve_sqd(
         # run_sqd is jitted and the entry counts are data-dependent, so the operator is built here.
         states_u = uniquify_states(states_p, states_size)
         pairs = _group_pairs(hamiltonian, states_u)  # one search, for the build and the check
-        build = _sparse_operator if matvec is Matvec.PAIRS else _bcsr_operator
+        build = _SPARSE_KERNELS[matvec][0]
         operator = build(hamiltonian, states_u, pairs, jax.sharding.get_mesh())
         LOG.info("Built the %s operator in %f seconds.", matvec, time.time() - start)
         result = _run_sparse(hamiltonian, states_u, operator, states_size, True, matvec, **tols)

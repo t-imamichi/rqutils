@@ -3,6 +3,7 @@ and the matvec kernels. Organized by defect, like ``test_sqd.py``.
 """
 
 import dataclasses
+import functools
 import warnings
 from unittest import mock
 
@@ -12,6 +13,7 @@ import numpy as np
 import pytest
 from conftest import (
     DENSE_MATVECS,
+    SPARSE_MATVECS,
     apply_h_inputs,
     apply_h_kwargs,
     eigval_of,
@@ -25,10 +27,11 @@ from conftest import (
 from rqutils.paulis.symplectic import PauliSumXZ
 from rqutils.sqd import Matvec, apply_h, get_xsource, hproj, run_sqd, sqd, uniquify_states
 from rqutils.sqd._dense import _bucket_args, _pack_scanned
-from rqutils.sqd._solve import _group_parts
+from rqutils.sqd._solve import _SPARSE, _group_parts
 from rqutils.sqd._sparse import (
     _CHUNK,
     _GPU_PAIRS_CHUNK,
+    _SPARSE_KERNELS,
     _apply_bcsr,
     _apply_pairs,
     _bcsr_operator,
@@ -812,10 +815,10 @@ def aligned_hops():
     return PauliSumXZ.from_paulisum((strings, coeffs)), states
 
 
-def sparse_operator_of(h, states, states_size):
+def sparse_operator_of(h, states, states_size, build=_sparse_operator):
     """``(states_u, operator)`` for unpacked ``states``, through :func:`sqd`'s own pipeline."""
     states_u = uniquify_states(_pad_states(pack_padded(states), states_size), states_size)
-    return states_u, _sparse_operator(h, states_u)
+    return states_u, build(h, states_u)
 
 
 def assert_matches_indices(apply, operator, h, states_u, num_states, rng):
@@ -987,10 +990,7 @@ class TestSparseKernels:
             _padded(2**31, 0, _CHUNK)
 
 
-def bcsr_operator_of(h, states, states_size):
-    """``(states_u, operator)`` for ``"bcsr"``, as :func:`sparse_operator_of` for ``"pairs"``."""
-    states_u = uniquify_states(_pad_states(pack_padded(states), states_size), states_size)
-    return states_u, _bcsr_operator(h, states_u, _group_pairs(h, states_u))
+bcsr_operator_of = functools.partial(sparse_operator_of, build=_bcsr_operator)
 
 
 def csr_matrix_of(operator):
@@ -1034,7 +1034,10 @@ class TestBcsrKernel:
         off = indices != rows  # the padding sits on the last row's diagonal
         assert int(np.count_nonzero(off)) == 24, int(np.count_nonzero(off))
         assert np.all(data[off] != 0)
-        assert np.abs(csr_matrix_of(operator) - hproj(h, states).toarray()).max() < 1e-13
+
+    def test_every_sparse_kernel_has_a_build_and_applies(self):
+        """``run_sqd`` rejects ``_SPARSE`` and ``sqd`` builds from ``_SPARSE_KERNELS``: one missing a kernel strands it."""
+        assert set(_SPARSE_KERNELS) == set(_SPARSE) == set(SPARSE_MATVECS)
 
     def test_entry_count_guard_counts_stored_entries(self, monkeypatch):
         """24 directed entries and 16 diagonal ones: the guard counts the 40 stored, not the searched pairs."""

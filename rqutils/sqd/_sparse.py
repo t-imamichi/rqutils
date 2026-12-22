@@ -334,6 +334,30 @@ def _compact(
     return t, s, jnp.where(live, d.ravel()[src], 0).reshape(shape)
 
 
+def _operator_inputs(
+    hamiltonian: PauliSumXZ,
+    states_u: StateList,
+    pairs: dict[int, tuple[np.ndarray, np.ndarray]] | None,
+) -> tuple[dict, jax.Array, jax.Array, jax.Array, range, int]:
+    """Both builders' ``(pairs, z, c, d0, groups, kmax)``, searching ``pairs`` when not given."""
+    z, c = jnp.asarray(hamiltonian.z), jnp.asarray(hamiltonian.c)
+    pairs = _group_pairs(hamiltonian, states_u) if pairs is None else pairs
+    first = int(hamiltonian.identity_first)
+    d0 = get_diagonal(z[0], c[0], states_u) if first else jnp.zeros(states_u.shape[0], c.dtype)
+    groups = range(first, hamiltonian.x.shape[0])
+    coeffs = np.asarray(hamiltonian.c)
+    kmax = max((int(np.count_nonzero(coeffs[g])) for g in groups), default=1)
+    return pairs, z, c, d0, groups, kmax
+
+
+def _place(mesh: jax.sharding.Mesh, a, *spec) -> jax.Array:
+    """Host ``a``, which every process holds, partitioned on its first axis: each process places its own shards."""
+    a = np.asarray(a)
+    return jax.make_array_from_callback(
+        a.shape, NamedSharding(mesh, PartitionSpec(mesh.axis_names, *spec)), lambda index: a[index]
+    )
+
+
 def _sparse_operator(
     hamiltonian: PauliSumXZ,
     states_u: StateList,
@@ -353,13 +377,7 @@ def _sparse_operator(
         ValueError: If the stored entry count reaches :math:`2^{31}` -- see :func:`_check_entries`.
     """
     size, chunk = states_u.shape[0], _chunk()
-    z, c = jnp.asarray(hamiltonian.z), jnp.asarray(hamiltonian.c)
-    pairs = _group_pairs(hamiltonian, states_u) if pairs is None else pairs
-    first = int(hamiltonian.identity_first)
-    d0 = get_diagonal(z[0], c[0], states_u) if first else jnp.zeros(size, c.dtype)
-    groups = range(first, hamiltonian.x.shape[0])
-    coeffs = np.asarray(hamiltonian.c)
-    kmax = max((int(np.count_nonzero(coeffs[g])) for g in groups), default=1)
+    pairs, z, c, d0, groups, kmax = _operator_inputs(hamiltonian, states_u, pairs)
 
     def alloc(count):  # i, j, group
         return [_padded(count, f, chunk) for f in (size - 1, size - 1, 0)]
@@ -369,44 +387,27 @@ def _sparse_operator(
     factors = _entry_factors(t, s, g, z, c, states_u, kmax)
     if mesh is None or mesh.empty:
         return d0, *_drop_zeros(t, s, factors, chunk, size)
-
-    # From host arrays every process holds, so each process places only its own shards.
-    def place(a, *spec):
-        a = np.asarray(a)
-        return jax.make_array_from_callback(
-            a.shape,
-            NamedSharding(mesh, PartitionSpec(mesh.axis_names, *spec)),
-            lambda index: a[index],
-        )
-
     entries = _drop_zeros(t, s, factors, chunk, size, mesh.size)
-    return place(d0), *(place(a, None, None) for a in entries)
+    return _place(mesh, d0), *(_place(mesh, a, None, None) for a in entries)
 
 
 def _bcsr_operator(
     hamiltonian: PauliSumXZ,
     states_u: StateList,
-    pairs: dict[int, tuple[np.ndarray, np.ndarray]],
+    pairs: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
     mesh: jax.sharding.Mesh | None = None,
 ) -> tuple[jax.Array, ...]:
     """Build ``"bcsr"``'s ``(d0, data, indices, indptr)`` on the host: ``"pairs"``' entries by row, as CSR.
 
-    Row ``r`` holds both directions of each nonzero pair touching it, then its diagonal, so the matvec
-    gathers and needs no scatter. Each factor is computed once, and rows are filled group by group with a
-    running counter, sort-free since a state is in at most one pair per X group (``poc/sparse/cpu-kernels.md``
-    §7). Padding is zero entries in the last row. Under a non-empty ``mesh`` each device holds the rows of
-    its slice of ``vec``, ``data``/``indices``/``indptr`` gaining a leading device axis.
+    Row ``r`` holds both directions of each nonzero pair touching it, then its diagonal; padding is zero
+    entries in the last row. Filled group by group, sort-free (``poc/sparse/cpu-kernels.md`` §7). Under a
+    non-empty ``mesh`` each device holds the rows of its slice of ``vec``, on a leading device axis.
 
     Raises:
         ValueError: If the stored entry count reaches :math:`2^{31}` -- see :func:`_check_entries`.
     """
     size, chunk = states_u.shape[0], _chunk()
-    z, c = jnp.asarray(hamiltonian.z), jnp.asarray(hamiltonian.c)
-    first = int(hamiltonian.identity_first)
-    d0 = get_diagonal(z[0], c[0], states_u) if first else jnp.zeros(size, c.dtype)
-    groups = range(first, hamiltonian.x.shape[0])
-    coeffs = np.asarray(hamiltonian.c)
-    kmax = max((int(np.count_nonzero(coeffs[g])) for g in groups), default=1)
+    pairs, z, c, d0, groups, kmax = _operator_inputs(hamiltonian, states_u, pairs)
 
     def alloc(count):  # i, j, group; padding has i == j, so a zero factor
         return [np.full(_class_length(count, chunk), f, np.int32) for f in (size - 1, size - 1, 0)]
@@ -415,48 +416,44 @@ def _bcsr_operator(
     chunks = (jnp.asarray(a.reshape(-1, chunk)) for a in (i, j, g))
     factors = np.asarray(_entry_factors(*chunks, z, c, states_u, kmax)).ravel()
     keep = factors != 0  # also drops the padding
-    stored = 2 * int(np.count_nonzero(keep)) + size
+    edges = np.concatenate([[0], np.cumsum(keep)])[np.cumsum([0, *sizes])]  # kept, per group
+    i, j, f = i[keep], j[keep], factors[keep]
+    del g, factors, keep
+    stored = 2 * len(i) + size
     _check_entries(stored)
-    degree = np.bincount(i[keep], minlength=size) + np.bincount(j[keep], minlength=size) + 1
-    indptr = np.zeros(size + 1, np.int64)
-    np.cumsum(degree, out=indptr[1:])
-    indices = np.empty(stored, np.int32)
-    data = np.empty(stored, factors.dtype)
-    nxt = indptr[:-1].copy()  # each row's next free slot
-    for a, b in itertools.pairwise(np.cumsum([0, *sizes])):
-        k = keep[a:b]
-        gi, gj, gf = i[a:b][k], j[a:b][k], factors[a:b][k]
-        rows = np.concatenate([gi, gj])  # distinct within a group
-        at = nxt[rows]
-        nxt[rows] += 1
-        indices[at], data[at] = np.concatenate([gj, gi]), np.concatenate([gf, gf.conj()])
-    indices[nxt], data[nxt] = np.arange(size, dtype=np.int32), np.asarray(d0)
-
     single = mesh is None or mesh.empty
-    devices = 1 if single else mesh.size
+    length = max(stored, min(_class_length(stored, chunk), _MAX_STATES)) if single else stored
+    indptr = np.zeros(size + 1, np.int32)
+    np.cumsum(np.bincount(i, minlength=size) + np.bincount(j, minlength=size) + 1, out=indptr[1:])
+    indices, data = np.full(length, size - 1, np.int32), np.zeros(length, f.dtype)
+    nxt = indptr[:-1].copy()  # each row's next free slot
+    for a, b in itertools.pairwise(edges):  # a state is in at most one pair per group
+        gi, gj, gf = i[a:b], j[a:b], f[a:b]
+        at_i, at_j = nxt[gi], nxt[gj]
+        indices[at_i], data[at_i], nxt[gi] = gj, gf, at_i + 1
+        indices[at_j], data[at_j], nxt[gj] = gi, gf.conj(), at_j + 1
+    d0_host = np.asarray(d0)
+    indices[nxt], data[nxt] = np.arange(size, dtype=np.int32), d0_host
+    indptr[-1] = length  # the padding joins the last row
+    if single:
+        return d0, *map(jnp.asarray, (data, indices, indptr))
+
+    devices = mesh.size
     rows = size // devices
     starts = indptr[::rows]  # each device's first entry, and the end
     held = int(np.diff(starts).max())
-    length = max(held, min(_class_length(held, chunk), _MAX_STATES))
-    out_data = np.zeros((devices, length), data.dtype)
-    out_indices = np.full((devices, length), size - 1, np.int32)
-    out_indptr = np.empty((devices, rows + 1), np.int32)
+    width = max(held, min(_class_length(held, chunk), _MAX_STATES))
+    shards = (
+        np.zeros((devices, width), data.dtype),
+        np.full((devices, width), size - 1, np.int32),
+        np.empty((devices, rows + 1), np.int32),
+    )
     for p, (a, b) in enumerate(itertools.pairwise(starts)):
-        out_data[p, : b - a], out_indices[p, : b - a] = data[a:b], indices[a:b]
-        out_indptr[p] = indptr[p * rows : (p + 1) * rows + 1] - a
-        out_indptr[p, -1] = length  # the padding joins the last row
-    entries = (out_data, out_indices, out_indptr)
-    if single:
-        return d0, *(jnp.asarray(a[0]) for a in entries)
-
-    def place(a, *spec):  # as _sparse_operator's: each process places only its own shards
-        return jax.make_array_from_callback(
-            a.shape,
-            NamedSharding(mesh, PartitionSpec(mesh.axis_names, *spec)),
-            lambda index: a[index],
-        )
-
-    return place(np.asarray(d0)), *(place(a, None) for a in entries)
+        shards[0][p, : b - a], shards[1][p, : b - a] = data[a:b], indices[a:b]
+        shards[2][p] = indptr[p * rows : (p + 1) * rows + 1] - a
+        shards[2][p, -1] = width
+    del data, indices
+    return _place(mesh, d0_host), *(_place(mesh, a, None) for a in shards)
 
 
 def _bcsr_product(
@@ -470,8 +467,7 @@ def _bcsr_product(
 def _apply_bcsr(
     vec: jax.Array, d0: jax.Array, data: jax.Array, indices: jax.Array, indptr: jax.Array
 ) -> jax.Array:
-    """``"bcsr"``: one CSR product, jaxlib's CSR kernel on CPU. ``d0`` is in the matrix; it rides in
-    ``args`` for the initial vector."""
+    """``"bcsr"``: ``d0`` is already in the matrix; it rides in ``args`` for the initial vector."""
     del d0
     return _bcsr_product(vec, data, indices, indptr)
 
@@ -573,12 +569,10 @@ def _pairs_scan(
     return _scan_add(updates, out, (pi, pj, d))
 
 
-#: Each sparse kernel's matvec, single-device and under a mesh.
-_SPARSE_APPLY = {
-    (Matvec.PAIRS, False): _apply_pairs,
-    (Matvec.PAIRS, True): _apply_pairs_mesh,
-    (Matvec.BCSR, False): _apply_bcsr,
-    (Matvec.BCSR, True): _apply_bcsr_mesh,
+#: Each sparse kernel's ``(build, apply, apply under a mesh)``, keyed as :data:`~rqutils.sqd._solve._SPARSE`.
+_SPARSE_KERNELS = {
+    Matvec.PAIRS: (_sparse_operator, _apply_pairs, _apply_pairs_mesh),
+    Matvec.BCSR: (_bcsr_operator, _apply_bcsr, _apply_bcsr_mesh),
 }
 
 
@@ -607,7 +601,7 @@ def _run_sparse(
     return _solve(
         hamiltonian,
         states_u,
-        _SPARSE_APPLY[matvec, sharding is not None],
+        _SPARSE_KERNELS[matvec][1 if sharding is None else 2],
         operator,
         lambda: operator[0],
         None,
