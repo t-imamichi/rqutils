@@ -354,6 +354,41 @@ class TestShardedPairs:
                 assert got == dict.fromkeys(got, 0) | {"all-gather": 1, "reduce-scatter": 1}, got
 
 
+class TestShardedBcsr:
+    """Row-partitioned ``"bcsr"``: each device the rows of its slice of ``vec``, one all-gather in, nothing out."""
+
+    def test_sharded_bcsr_matches_single_device_and_dense(self):
+        for label, case in _bcsr_mesh().items():
+            assert case["single"] == pytest.approx(case["dense"], abs=1e-10), label
+            for devices, cell in case["devices"].items():
+                where = f"{label}/{devices}"
+                assert cell["eigval"] == pytest.approx(case["single"], abs=1e-12), where
+                assert cell["product_diff"] < 1e-12, (where, cell["product_diff"])
+
+    def test_rows_are_partitioned_not_replicated(self):
+        """A replicated operator agrees in value, so the spec and per-device rows are asserted."""
+        for label, case in _bcsr_mesh().items():
+            for devices, cell in case["devices"].items():
+                where = f"{label}/{devices}"
+                assert cell["specs"] == ["P('x',)", *["P('x', None)"] * 3], where
+                assert cell["product_spec"] == "P(None, 'x')", where
+                counts = cell["rows_per_device"]
+                assert counts == [512 // int(devices)] * int(devices), (where, counts)
+                assert cell["same_rows"], where
+
+    def test_one_all_gather_and_nothing_else_per_batched_matvec(self):
+        for case in _bcsr_mesh().values():
+            for cell in case["devices"].values():
+                got = cell["collectives"]
+                assert got == dict.fromkeys(got, 0) | {"all-gather": 1}, got
+
+
+@functools.cache
+def _bcsr_mesh():
+    """``bcsr_mesh``'s result, run once for the three tests above."""
+    return run_sharded_child("bcsr_mesh")
+
+
 @functools.cache
 def _pairs_mesh():
     """``pairs_mesh``'s result, run once for the three tests above: it is deterministic, ~8 s a run."""

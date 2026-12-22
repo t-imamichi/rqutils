@@ -334,8 +334,8 @@ and fills `residual`/`ax_norm` only under `check_residual=True`; pad its input w
 **`matvec=` takes a `Matvec` member** (a `StrEnum`; plain strings raise `TypeError`, since the string form was
 never released) **naming the kernel by what it stores**: `"onthefly"` (nothing; sources searched and factors
 computed every matvec — the memory floor), `"indices"` (per-group source-index tables; the default) and
-`"tables"` (indices *and* factors), plus one sparse kernel, `"pairs"` (each transition once, with its
-factor). `"csr"` and `"ell"` were removed for it, dominated or mixed on both backends
+`"tables"` (indices *and* factors), plus two sparse kernels, `"pairs"` (each transition once, with its
+factor) and `"bcsr"` (each entry by row). `"csr"` and `"ell"` were removed for it, dominated or mixed on both backends
 (`poc/sparse/tune.md` §3); `poc/sparse/legacy.py` keeps them for the POCs, keyed by string name.
 **On CUDA `_scan_add` carries a complex `out` as real and imaginary parts; don't merge them** — XLA's GPU
 scatter would split the whole carry every scan step, 2.5–17.9× per iteration. The split loses on CPU, so
@@ -349,7 +349,11 @@ counts stored entries; XX+YY hops cancel on aligned spins, 86% of `type1`'s pair
 contiguous slice of the flat entries per device, balanced to one entry, one all-gather and one reduce-scatter per matvec; every process still builds the
 whole host operator, so multi-process is unrun), and its
 residual check runs on the host after the solve, from the build's searched pairs and recomputed
-diagonals (`_sparse_residual`), so it reads none of its cached data. Measurements: `poc/sparse/pairs.md` §9–§10. Before
+diagonals (`_sparse_residual`), so it reads none of its cached data. Measurements: `poc/sparse/pairs.md` §9–§10.
+**`"bcsr"` is the same entries by row** (both directions, then the diagonal) as CSR through
+`jax.experimental.sparse.BCSR`, gathers only; it shares the search, guard, size classes and check, and is
+row-parallel under a mesh (one all-gather). Its speed is jaxlib's CPU CSR call, which **a data dtype unlike the
+vector's silently skips** — `TestBcsrKernel` asserts the call; keep `data` in `.c`'s dtype (`poc/sparse/cpu-kernels.md`). Before
 2026-09-26 this was `cache_level=(source_indices, diagonals)`, the three being `(0, 0)`, `(1, 0)` and
 `(1, 2)`; `NOTES.md` and older docs still use the tuples. The other three tuples were dominated on memory
 *and* time (`NOTES.md`'s n=100 memory and n=22 six-level timing tables), which is why no name exists for them.

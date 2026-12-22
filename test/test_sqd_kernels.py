@@ -29,7 +29,9 @@ from rqutils.sqd._solve import _group_parts
 from rqutils.sqd._sparse import (
     _CHUNK,
     _GPU_PAIRS_CHUNK,
+    _apply_bcsr,
     _apply_pairs,
+    _bcsr_operator,
     _chunk,
     _group_pairs,
     _host_sources,
@@ -983,6 +985,83 @@ class TestSparseKernels:
         """Raises before allocating: the passing side is every sparse solve in this file."""
         with pytest.raises(ValueError, match="2147483648 entries"):
             _padded(2**31, 0, _CHUNK)
+
+
+def bcsr_operator_of(h, states, states_size):
+    """``(states_u, operator)`` for ``"bcsr"``, as :func:`sparse_operator_of` for ``"pairs"``."""
+    states_u = uniquify_states(_pad_states(pack_padded(states), states_size), states_size)
+    return states_u, _bcsr_operator(h, states_u, _group_pairs(h, states_u))
+
+
+def csr_matrix_of(operator):
+    """``"bcsr"``'s operator as a dense matrix, read by scipy rather than by jax."""
+    import scipy.sparse
+
+    _, data, indices, indptr = (np.asarray(a) for a in operator)
+    size = len(indptr) - 1
+    return scipy.sparse.csr_array((data, indices, indptr), shape=(size, size)).toarray()
+
+
+class TestBcsrKernel:
+    """``"bcsr"``: ``"pairs"``' entries by row, both directions and the diagonal, as one CSR product."""
+
+    @pytest.mark.parametrize("kind", TestSparseKernels.KINDS)
+    @pytest.mark.parametrize("states_size", [20, 32])
+    def test_product_matches_indices(self, kind, states_size):
+        rng = np.random.default_rng(20260926)
+        strings, coeffs, states = sparse_fixture(kind, rng)
+        h = PauliSumXZ.from_paulisum((strings, coeffs.tolist()))
+        states_u, operator = bcsr_operator_of(h, states, states_size)
+        assert_matches_indices(_apply_bcsr, operator, h, states_u, len(states), rng)
+
+    @pytest.mark.parametrize("kind", ["real", "none_real"])
+    def test_matrix_is_hproj(self, kind):
+        """Against ``hproj``'s matrix, read by scipy: a row placed on the wrong state, or a reverse
+        direction missing its ``conj``, moves an entry that a Hermitian product can hide."""
+        strings, coeffs, states = sparse_fixture(kind, np.random.default_rng(20260926))
+        h = PauliSumXZ.from_paulisum((strings, coeffs.tolist()))
+        _, operator = bcsr_operator_of(h, states, len(states))
+        dense = hproj(h, states).toarray()
+        assert np.iscomplexobj(dense) == (kind == "none_real")
+        assert np.abs(csr_matrix_of(operator) - dense).max() < 1e-13
+
+    def test_zero_factor_pairs_are_not_stored(self):
+        """Both directions of ``hproj``'s 12 nonzero pairs, not of all 24 searched."""
+        h, states = aligned_hops()
+        _, operator = bcsr_operator_of(h, states, 16)
+        _, data, indices, indptr = (np.asarray(a) for a in operator)
+        rows = np.repeat(np.arange(16), np.diff(indptr))
+        off = indices != rows  # the padding sits on the last row's diagonal
+        assert int(np.count_nonzero(off)) == 24, int(np.count_nonzero(off))
+        assert np.all(data[off] != 0)
+        assert np.abs(csr_matrix_of(operator) - hproj(h, states).toarray()).max() < 1e-13
+
+    def test_entry_count_guard_counts_stored_entries(self, monkeypatch):
+        """24 directed entries and 16 diagonal ones: the guard counts the 40 stored, not the searched pairs."""
+        import rqutils.sqd._sparse as sparse_module
+
+        h, states = aligned_hops()
+        monkeypatch.setattr(sparse_module, "_MAX_STATES", 40)
+        bcsr_operator_of(h, states, 16)
+        monkeypatch.setattr(sparse_module, "_MAX_STATES", 39)
+        with pytest.raises(ValueError, match="40 entries"):
+            bcsr_operator_of(h, states, 16)
+
+    @pytest.mark.parametrize("kind", ["real", "none_real"])
+    def test_lowers_to_jaxlib_csr_kernel(self, kind):
+        """The speed is jaxlib's CSR call (``poc/sparse/cpu-kernels.md`` §4); a data dtype unlike the vector's
+        falls back to the generic gather and scatter without an error, so the call is asserted."""
+        strings, coeffs, states = sparse_fixture(kind, np.random.default_rng(20260926))
+        h = PauliSumXZ.from_paulisum((strings, coeffs.tolist()))
+        _, operator = bcsr_operator_of(h, states, 32)
+        dtype = np.asarray(h.c).dtype
+        for shape in ((32,), (2, 32)):
+            text = jax.jit(_apply_bcsr).lower(jnp.ones(shape, dtype), *operator).as_text()
+            assert "cpu_csr_sparse_dense_ffi" in text, (kind, shape)
+        # The control: a vector of another dtype misses the call, so the assertion above can fail.
+        other = np.complex128 if dtype == np.float64 else np.float64
+        text = jax.jit(_apply_bcsr).lower(jnp.ones(32, other), *operator).as_text()
+        assert "cpu_csr_sparse_dense_ffi" not in text
 
 
 class TestBucketedDiagonals:

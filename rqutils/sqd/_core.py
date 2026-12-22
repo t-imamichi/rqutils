@@ -16,6 +16,7 @@ from rqutils.paulis.symplectic import PauliSumXZ
 from rqutils.sqd._diagonal import get_diagonal
 from rqutils.sqd._solve import (
     _RESIDUAL_SLACK,
+    _SPARSE,
     Matvec,
     SqdResult,
     _check_matvec,
@@ -23,7 +24,13 @@ from rqutils.sqd._solve import (
     _residual_floor_of,
     run_sqd,
 )
-from rqutils.sqd._sparse import _group_pairs, _run_sparse, _sparse_operator, _sparse_residual
+from rqutils.sqd._sparse import (
+    _bcsr_operator,
+    _group_pairs,
+    _run_sparse,
+    _sparse_operator,
+    _sparse_residual,
+)
 from rqutils.sqd._states import (
     _MAX_STATES,
     StateList,
@@ -191,7 +198,8 @@ def sqd(
 
             A sparse ``matvec`` is built on the host before the solve (logged as its own phase),
             its array shapes rounded up to size classes so the solve recompiles per class rather
-            than per subspace. Under a mesh ``Matvec.PAIRS`` runs term-parallel (module documentation).
+            than per subspace. Under a mesh ``Matvec.PAIRS`` runs term-parallel and ``Matvec.BCSR``
+            row-parallel (module documentation).
         prefilter: ``(degree, cycles)`` Chebyshev prefilter, forwarded verbatim to
             :func:`rqutils.ground_locg.ground_locg` (see there) and validated by
             :func:`rqutils.ground_locg._check_prefilter`. Static; ``None`` disables it and restores
@@ -238,7 +246,7 @@ def sqd(
             **while** ``rtol`` is zero; or if ``rtol`` is at least 0.5, where any vector would report
             convergence.
 
-            If ``Matvec.PAIRS`` would store :math:`2^{31}` or more entries, counted after the
+            If ``Matvec.PAIRS`` or ``Matvec.BCSR`` would store :math:`2^{31}` or more entries, counted after the
             exactly-zero ones are dropped.
         TypeError: If ``matvec`` is not a :class:`Matvec` member, a plain string included; if
             ``prefilter`` is neither None nor a ``(degree, cycles)`` pair of ints; or if ``atol`` is
@@ -317,13 +325,14 @@ def _solve_sqd(
     LOG.debug("Starting SQD with array size %s", states_size)
     start = time.time()
     tols = {"maxiter": maxiter, "atol": atol, "rtol": rtol, "prefilter": prefilter}
-    if matvec is Matvec.PAIRS:
+    if matvec in _SPARSE:
         # run_sqd is jitted and the entry counts are data-dependent, so the operator is built here.
         states_u = uniquify_states(states_p, states_size)
         pairs = _group_pairs(hamiltonian, states_u)  # one search, for the build and the check
-        operator = _sparse_operator(hamiltonian, states_u, pairs, jax.sharding.get_mesh())
+        build = _sparse_operator if matvec is Matvec.PAIRS else _bcsr_operator
+        operator = build(hamiltonian, states_u, pairs, jax.sharding.get_mesh())
         LOG.info("Built the %s operator in %f seconds.", matvec, time.time() - start)
-        result = _run_sparse(hamiltonian, states_u, operator, states_size, True, **tols)
+        result = _run_sparse(hamiltonian, states_u, operator, states_size, True, matvec, **tols)
         del operator  # the check reads none of it
         residual, ax_norm = _sparse_residual(
             hamiltonian, states_u, result.eigval, result.eigvec, pairs

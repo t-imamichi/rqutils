@@ -121,6 +121,8 @@ cheaper option in memory too.
 - ``Matvec.PAIRS``: each transition :math:`(a, b)`, :math:`a < b`, of a non-identity X group once, with
   :math:`d = C^{(j)}_a`, applied as :math:`v'_a \mathrel{+}= d v_b` and
   :math:`v'_b \mathrel{+}= \bar{d} v_a` -- exact, since :math:`H_{ba} = \overline{H_{ab}}` per X signature.
+- ``Matvec.BCSR``: the same entries by row, both directions and the diagonal, as CSR, applied by
+  :class:`jax.experimental.sparse.BCSR` (jaxlib's CSR kernel on CPU): gathers only, no scatter.
 
 The other dense storage combinations are dominated on both memory and time (``NOTES.md``), as were
 two other sparse layouts, ``"csr"`` and ``"ell"``, removed for ``Matvec.PAIRS`` (``poc/sparse/tune.md``,
@@ -130,6 +132,11 @@ cancel on aligned spins, 86% of one XXZ chain's pairs); :func:`sqd` builds it ho
 ``poc/sparse/pairs.md`` has the measurements. Under a mesh it runs term-parallel, each device a contiguous
 slice of the entries, with one all-gather and one reduce-scatter per matvec (``markdown/pairs-mesh-proposal.md``,
 section 4.1).
+``Matvec.BCSR`` stores each entry twice and so holds 2--4x ``Matvec.PAIRS``' operator, +16--32% of a whole
+solve, for 1.3x / 4.6--5.0x its solve on an XXZ chain at 0.4 / 5 pairs per state, and 11--15x
+``Matvec.TABLES`` at under a quarter of its memory (``poc/sparse/cpu-kernels.md``, sections 4 and 6). It is
+measured on CPU only: on CUDA it reaches cuSPARSE only with ``jax_bcoo_cusparse_lowering`` set. Under a mesh
+each device holds the rows of its slice of the vector, with one all-gather per matvec.
 
 **The source-index setup dominates the solve, so this is not a symmetric memory-for-speed dial:**
 ``Matvec.ONTHEFLY`` pays the :math:`J`-fold :func:`get_xsource` search once per matvec rather than
@@ -165,8 +172,8 @@ elements (:func:`get_xsource` is a binary search and does not contribute). GPU m
 O(100)GB per device as of mid-2026, sets a comparable limit (``NOTES.md``, "The ``N ≤ 2^31 - 1``
 ceiling").
 
-``Matvec.PAIRS`` has a second int32 ceiling, :math:`2^{31} - 1` stored entries, counted after the exact
-zeros are dropped and over the whole operator even under a mesh. Past it, use ``Matvec.INDICES``.
+``Matvec.PAIRS`` and ``Matvec.BCSR`` have a second int32 ceiling, :math:`2^{31} - 1` stored entries,
+counted after the exact zeros are dropped and over the whole operator even under a mesh. Past it, use ``Matvec.INDICES``.
 
 When the source indices are cached, the state list :math:`S` is also sharded once they are computed.
 

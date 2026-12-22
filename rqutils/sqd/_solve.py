@@ -31,6 +31,11 @@ class Matvec(StrEnum):
     INDICES = "indices"
     TABLES = "tables"
     PAIRS = "pairs"
+    BCSR = "bcsr"
+
+
+#: The kernels :func:`~rqutils.sqd.sqd` builds on the host; :func:`run_sqd` rejects them.
+_SPARSE = (Matvec.PAIRS, Matvec.BCSR)
 
 
 def _check_matvec(matvec: Any) -> None:
@@ -217,7 +222,7 @@ def run_sqd(
     """
     # Static, so this runs once per trace; sqd validates too, and this covers direct poc/ callers.
     _check_matvec(matvec)
-    if matvec is Matvec.PAIRS:
+    if matvec in _SPARSE:
         raise ValueError(
             f"run_sqd cannot build matvec=Matvec.{matvec.name}: its entry counts are data-dependent, "
             "so the operator is built host-side before the solve. Call sqd(..., matvec=...) "
