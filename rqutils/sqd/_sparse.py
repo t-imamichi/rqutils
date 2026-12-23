@@ -16,7 +16,7 @@ from jax.sharding import NamedSharding, PartitionSpec, get_abstract_mesh
 from rqutils.paulis.symplectic import PauliSumXZ
 from rqutils.sqd._dense import _apply_h_kernel, _pack_scanned
 from rqutils.sqd._diagonal import _z_parity, get_diagonal
-from rqutils.sqd._solve import _SOLVE_STATIC, Matvec, SqdResult, _solve
+from rqutils.sqd._solve import _SOLVE_STATIC, Matvec, SqdResult, _residual, _solve
 from rqutils.sqd._states import _MAX_STATES, StateList, _is_filler
 
 #: Entries per scanned chunk, so the sparse kernels' temporaries are ``O(chunk)`` (``poc/sparse/pairs.md``).
@@ -194,17 +194,18 @@ def _sparse_residual(
     eigvec: jax.Array,
     pairs: dict[int, tuple[np.ndarray, np.ndarray]],
 ) -> tuple[jax.Array, jax.Array]:
-    """``(||Hv - Ev||, ||Hv||)`` by the ``"indices"`` kernel one group at a time, from the build's ``pairs``.
+    """:func:`~rqutils.sqd._solve._residual` by the ``"indices"`` kernel one group at a time.
 
-    Reads none of the sparse operator, and reuses the search (:func:`_group_pairs`) as the dense kernels
-    reuse cached xsources (``NOTES.md``, "sqd sparse kernels: the residual check runs on the host").
+    Reads none of the sparse operator, and reuses the build's ``pairs`` (:func:`_group_pairs`) as the
+    dense kernels reuse cached xsources (``NOTES.md``, "sqd sparse kernels: the residual check runs on
+    the host").
     """
     x, z, c = hamiltonian.arrays
     ax = jnp.zeros_like(eigvec)
     for g, xsource in enumerate(_pair_xsources(x, states_u, pairs)):
         scanned = _pack_scanned(Matvec.INDICES, xsource[None], z[g : g + 1], c[g : g + 1])
         ax = _apply_h_kernel(eigvec, scanned, states_u, matvec=Matvec.INDICES, init=ax)
-    return jnp.linalg.norm(ax - eigval * eigvec), jnp.linalg.norm(ax)
+    return _residual(ax, eigval, eigvec)
 
 
 def _padded(count: int, fill: int, chunk: int) -> np.ndarray:

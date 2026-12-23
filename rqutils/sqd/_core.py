@@ -375,8 +375,9 @@ def _checked_eigval(
             f"LOBPCG reported convergence, but the returned pair fails an independent check: "
             f"||Hv - Ev|| recomputed after the solve is {residual:.3e}, above {threshold:.3e} "
             f"({_RESIDUAL_SLACK:g}x the convergence bound {bound:.3e}). The eigenvector is "
-            "inconsistent with its eigenvalue, which raising `maxiter` or loosening a tolerance "
-            "cannot fix; please report it with the Hamiltonian and states."
+            f"{'zero or not finite' if np.isnan(residual) else 'inconsistent with its eigenvalue'}, "
+            "which raising `maxiter` or loosening a tolerance cannot fix; please report it with the "
+            "Hamiltonian and states."
         )
     return eigval
 

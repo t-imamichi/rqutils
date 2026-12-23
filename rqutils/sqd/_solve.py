@@ -143,6 +143,12 @@ class SqdResult(NamedTuple):
     ax_norm: jax.Array | None = None
 
 
+def _residual(ax: jax.Array, eigval: jax.Array, eigvec: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """``(||Hv - Ev||, ||Hv||)`` per unit ``||v||``: a zero eigenvector, which has no residual, gives NaN."""
+    norm = jnp.linalg.norm(eigvec)
+    return jnp.linalg.norm(ax - eigval * eigvec) / norm, jnp.linalg.norm(ax) / norm
+
+
 #: Static arguments of both jitted solve entry points, :func:`run_sqd` and :func:`_run_sparse`.
 _SOLVE_STATIC = [
     "states_size",
@@ -211,9 +217,10 @@ def run_sqd(
             either suffices; see :func:`rqutils.ground_locg.ground_locg`, which both are forwarded to.
         prefilter: Optional ``(degree, cycles)`` Chebyshev prefilter, forwarded by keyword to
             :func:`rqutils.ground_locg.ground_locg`, and static as it is there.
-        check_residual: Recompute ``||Hv - Ev||`` and ``||Hv||`` after the solve, into ``residual``
-            and ``ax_norm``, from recomputed diagonals (and a fresh search unless ``xsources`` are
-            cached). :func:`sqd` turns it on and raises on the result.
+        check_residual: Recompute ``||Hv - Ev||`` and ``||Hv||`` per unit ``||v||`` after the solve,
+            into ``residual`` and ``ax_norm`` (NaN for a zero ``v``), from recomputed diagonals (and
+            a fresh search unless ``xsources`` are cached). :func:`sqd` turns it on and raises on the
+            result.
 
     Raises:
         TypeError: If ``matvec`` is not a :class:`Matvec` member.
@@ -385,9 +392,8 @@ def _solve(
         ref = Matvec.ONTHEFLY if groups is None else Matvec.INDICES
         scanned_ref = tuple(_pack_scanned(ref, *g) for g in groups or (hamiltonian.arrays,))
         ax = _apply_parts(eigvec, scanned_ref, states_u, ref)
-        result = result._replace(
-            residual=jnp.linalg.norm(ax - eigval * eigvec), ax_norm=jnp.linalg.norm(ax)
-        )
+        residual, ax_norm = _residual(ax, eigval, eigvec)
+        result = result._replace(residual=residual, ax_norm=ax_norm)
     if return_eigvec:
         if sharding:
             eigvec = jax.reshard(eigvec, PartitionSpec(None))

@@ -490,8 +490,9 @@ def _chebyshev_prefilter(
     Applies :math:`T_{\text{degree}}` of :math:`(A - c)/e` mapping ``[theta, hi]`` onto
     :math:`[-1, 1]`, ``cycles`` times. Eigenvalues inside that band are damped by
     :math:`1/T_{\text{degree}}`; anything below ``theta`` sits outside :math:`[-1, 1]` and grows like
-    :math:`\cosh`, so the ground state comes out amplified relative to everything else. Cost is
-    ``cycles * (degree + 1)`` matrix-vector products and three live vectors, independent of ``degree``.
+    :math:`\cosh`, so the ground state comes out amplified relative to everything else. Each step
+    rescales the carried pair by one norm, so no degree overflows. Cost is ``cycles * (degree + 1)``
+    matrix-vector products and norms, and three live vectors, independent of ``degree``.
 
     THE LOWER EDGE IS THE CURRENT RAYLEIGH QUOTIENT, RE-READ EACH CYCLE, AND THAT IS LOAD-BEARING: it
     starts above ``lambda_0`` and descends, so it never brackets the target out, where an accurate
@@ -511,7 +512,11 @@ def _chebyshev_prefilter(
         def term(carry, _):
             previous, current = carry
             nxt = 2.0 * (matvec(current, *args) - centre * current) / half - previous
-            return (current, nxt), None
+            # Unscaled, T_k overflowed float64 at degree 512 (NOTES.md, "the recurrence overflows");
+            # the recurrence is linear, so one scale on the pair keeps its direction.
+            scale = jnp.linalg.norm(nxt)
+            scale = jnp.where(scale == 0.0, 1.0, scale)
+            return (current / scale, nxt / scale), None
 
         first = (matvec(vec, *args) - centre * vec) / half
         return normalize(jax.lax.scan(term, (vec, first), None, length=degree - 1)[0][1]), None
@@ -652,9 +657,9 @@ def ground_locg(
             a callable and ``xinit`` is an integer.
         prefilter: Optional ``(degree, cycles)`` Chebyshev prefilter applied to ``xinit`` before the
             iteration, damping the unwanted band of the spectrum. Static; ``None`` (the default)
-            leaves the traced graph unchanged. Costs ``cycles * (degree + 1)`` matvecs and three live
-            vectors, with no growing basis, and is sharding-transparent. ``degree <= 1`` or
-            ``cycles == 0`` is a legal no-op.
+            leaves the traced graph unchanged. Costs ``cycles * (degree + 1)`` matvecs, one norm per
+            matvec, and three live vectors, with no growing basis, and is sharding-transparent. Any
+            ``degree`` is safe from overflow. ``degree <= 1`` or ``cycles == 0`` is a legal no-op.
 
             **It changes only the path, not the answer -- provided ``prefilter_hi`` is a true upper
             bound.** An under-estimate removes the target from the iterate's span and returns an

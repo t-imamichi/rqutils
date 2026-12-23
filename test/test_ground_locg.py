@@ -874,6 +874,22 @@ class TestChebyshevPrefilter:
             f"filtered run found a different eigenvector (overlap {overlap})"
         )
 
+    @pytest.mark.parametrize("degree", [512, 1024, 4096])
+    def test_a_high_degree_does_not_overflow(self, degree):
+        """Defect: the unscaled recurrence grows like ``cosh(degree * arccosh|x|)`` past float64.
+
+        Measured on this fixture: ``(512, 1)`` gave 0.0 with ``||v|| = 0`` and ``(1024, 1)`` gave NaN,
+        both with ``converged=True``, against LAPACK's -5.0.
+        """
+        rng = np.random.default_rng(20260828)
+        mat = self._gapped(96, rng, gap=0.5)
+        xinit = jnp.asarray(rng.normal(size=96))
+        reference = lowest(mat)
+        result = ground_locg(jnp.asarray(mat), xinit, maxiter=500, prefilter=(degree, 1))
+        assert bool(result[3]), f"degree={degree} failed to converge"
+        assert abs(float(result[0]) - reference) < 1e-10, (degree, float(result[0]), reference)
+        assert abs(float(jnp.linalg.norm(result[1])) - 1.0) < 1e-12, "eigenvector lost its norm"
+
     def test_tiny_gap_still_finds_the_ground_state(self):
         """THE CASE THAT BREAKS A FILTER BUILT ON AN ACCURATE ``lambda_1``.
 

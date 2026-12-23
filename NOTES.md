@@ -3084,6 +3084,35 @@ elementwise `abs` and two reductions.
 - All single-device CPU; `poc/prefilter_gpu.py` sweeps the grid on a GPU ("The GPU prefilter sweep: the
   peak transfers, its location does not (2026-09-04)").
 
+### ground_locg._chebyshev_prefilter: the recurrence overflows without a rescale (2026-12-23)
+
+The unscaled three-term recurrence grows like `cosh(degree · arccosh|x|)`, so a high degree overflowed
+float64: `normalize` turned the inf iterate into exact zeros, and the solve reported eigenvalue 0.0,
+`||v|| = 0` and `converged=True`.
+
+- **`ground_locg`:** on the 96-dim gapped matrix of `TestChebyshevPrefilter`, `(512, 1)` gave 0.0 and
+  `(1024, 1)` gave NaN, both converged, against LAPACK's -5.0.
+- **`sqd`:** n=60 `xxz` `type1` `"bcsr"` gave 0.0 at `2^21` with `(512, 1)` (`(384, 1)` was correct, -13.52).
+  At `2^12` `"indices"` gave 0.0 with `(1024, 1)` and raised on NaN with `(2048, 1)`.
+- **Why nothing caught it:** `sqd`'s independent check passed the zero vector, since `||H·0 − 0·0|| = 0`.
+- **Found by:** a `"bcsr"` degree sweep. At `2^21` `(128, 2)` was 1.49× / 1.32× `(32, 2)` on `type1` / `type2`,
+  one size, unswept.
+
+**Fix.** Each step divides the carried pair by `||nxt||`. The recurrence is linear, so the direction is
+unchanged, and the output was normalized anyway. It costs one reduction per matvec: about 2% of a
+`"bcsr"` `(32, 2)` solve at `2^21`, the cheapest matvec and so the worst case (3.82–3.88 against
+3.90–3.95 s on `type1`, alternating processes against a `dev` worktree, load average up to 10).
+
+The Zhou–Saad scaled filter needs no reduction, but it scales by `T_k` at a true lower bound on `λ_min`,
+which a callable `mat` does not supply. Rescaling every k steps either loses the guarantee when θ nears
+`hi`, or puts a collective inside a conditional.
+
+**The check now reports residuals per unit `||v||`** (`_residual`), so a zero vector gives NaN and raises
+`EigenpairCheckError` ("zero or not finite").
+
+**Reproduction.** The two regression tests are `test_a_high_degree_does_not_overflow` and
+`test_a_zero_eigenvector_raises_the_subclass`. No committed script reproduces the `2^21` numbers.
+
 ### ground_locg.ground_locg: the out-of-range one-hot
 
 The one-hot is built as `iota == xinit`, so an out-of-range (or negative) index matches nothing and

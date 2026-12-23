@@ -981,6 +981,36 @@ class TestEigenpairCheck:
         # Callers retry on this substring (non-convergence); a wrong pair must not match it.
         assert "did not converge" not in str(excinfo.value)
 
+    @pytest.mark.parametrize("matvec", MATVECS)
+    def test_a_zero_eigenvector_raises_the_subclass(self, matvec, monkeypatch):
+        """Defect: a zero ``v`` has ``||Hv - Ev|| = 0``, so the check passed it and ``sqd`` returned 0.0.
+
+        The shape an overflowing prefilter produced: ``prefilter=(512, 1)`` at ``2^21`` states gave
+        eigenvalue 0.0, ``||v|| = 0`` and ``converged=True`` against a true -13.52.
+        """
+        import rqutils.sqd._solve as solve_module
+
+        real = solve_module.ground_locg
+
+        def zeroed(*args, **kwargs):
+            _, eigvec, iters, converged = real(*args, **kwargs)
+            return jnp.zeros((), eigvec.real.dtype), jnp.zeros_like(eigvec), iters, converged
+
+        rng = np.random.default_rng(20260825)
+        strings = real_pauli_strings(6, 8, rng)
+        coeffs = rng.normal(size=len(strings))
+        states = unique_states(20, 6, rng)
+        monkeypatch.setattr(solve_module, "ground_locg", zeroed)
+        run_sqd.clear_cache()  # `ground_locg` is read at trace time
+        _run_sparse.clear_cache()
+        try:
+            with pytest.raises(EigenpairCheckError, match="zero or not finite"):
+                sqd((strings, coeffs.tolist()), states, matvec=matvec, return_eigvec=False)
+        finally:
+            monkeypatch.undo()
+            run_sqd.clear_cache()  # or later tests reuse the defective trace
+            _run_sparse.clear_cache()
+
     def test_the_check_reuses_cached_xsources_but_never_a_cached_diagonal(self):
         """The check must rebuild every diagonal, and must not redo the search when xsources are cached.
 
