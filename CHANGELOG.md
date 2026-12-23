@@ -2,6 +2,43 @@
 
 Releases are tags on `dev`; the package version stays `0.2.0` across the `dev-0.2.x` tags.
 
+## Unreleased
+
+Changes since `dev-0.2.7` (`887e982`).
+
+### Breaking
+
+- **`ground_locg` returns `eigval` NaN with `converged=False` for a zero or non-finite iterate.** That covers
+  a zero, NaN or inf `xinit`, or an operator producing inf or NaN, and the iteration now stops there.
+  - It used to return `0.0` with `converged=True` for a zero `xinit`, and NaN with `converged=True` for a
+    non-finite one.
+  - `maxiter=0` reports such a seed as NaN too.
+  - A caller that checks `converged` is unaffected. One that reads `eigval` without checking it now sees NaN.
+- **`PauliSumXZ.from_paulisum` raises `ValueError` on a NaN or infinite coefficient**, a NaN imaginary part
+  included. Such a coefficient used to reach the solve, where `sqd` blamed its own iterate.
+
+### Added
+
+- **`Matvec.BCSR`**: `"pairs"`' entries stored by row as CSR, through `jax.experimental.sparse.BCSR`. Like
+  `"pairs"` it is `sqd`-only.
+  - On a CPU (n=60 XXZ at `2^21`), a solve runs 1.3× `"pairs"` on `type1` and 4.6–5.0× on `type2`.
+  - It costs 16–32% more memory (`poc/sparse/cpu-kernels.md`).
+
+### Fixed
+
+- **A high `prefilter` degree returned a silent wrong answer.** The Chebyshev recurrence overflowed
+  float64: `prefilter=(512, 1)` at `2^21` states gave eigenvalue 0.0 with `converged=True`, against a
+  true −13.52. Each step now rescales, so any degree is safe.
+- **`sqd`'s independent check passed a zero eigenvector.** It now takes the residual per unit `‖v‖`, so a
+  zero eigenvector raises `EigenpairCheckError`.
+  - A non-finite eigenvalue raises `EigenpairCheckError` too, before the convergence check, so it never
+    reads as "did not converge".
+
+### Changed
+
+- **The prefilter's rescale is folded into the next step's pass.** It measured 1.12–1.25× faster on the
+  filter and 1.00–1.16× per solve, on `"bcsr"` at `2^21` (`poc/prefilter-rescale.md`).
+
 ## dev-0.2.7 (2026-12-14)
 
 Changes since `dev-0.2.6` (`f5a981a`).

@@ -143,6 +143,10 @@ it is closed for the solver (CLAUDE.md, "Reduced precision in `ground_locg`").
 
 1. **How much of the remaining solver time is vector work, and how much dispatch.** That decides whether
    anything but a forbidden solver port could use the GPU further (§5).
+   - On the CPU, at `2^21`, it is bandwidth, not dispatch. `ground_locg`'s loop body writes 51 full-length
+     vectors per iteration, at about 0.29 ms each, which is the `axpy` floor's rate.
+   - This is in `NOTES.md`, "a stacked `(3, N)` basis does not cut the vector work". The GPU side is
+     still open.
 2. **The kernel grows faster than `N` from `2^22` to `2^23`**, 2.65× per width-2 launch, unexplained. Its
    threadgroup is a fixed 256 and untuned.
 3. **The `metal` arm as rebuilt on `rows.layout`** has not run on a GPU. Each row's sum is order-independent,

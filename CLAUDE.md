@@ -649,12 +649,20 @@ Downstream-visible breaks and hard limits. `CHANGELOG.md` carries each of these 
   does **not** help (the spec is already `P()` — the problem is addressability, not layout), and the fix
   must stay non-collective so a rank on another branch cannot deadlock. `main` and `metal` still carry the
   unfixed line (`product` predates the module and has no `sqd.py`).
+- **`ground_locg` returns `eigval` NaN with `converged=False` for a zero or non-finite iterate**, where
+  a zero `xinit` returned a converged `0.0`. `from_paulisum` raises on a non-finite coefficient. Rule and
+  reasons: the `converged` bullet under `ground_locg.py` above.
 - **`apply_h` with a real `vec` and complex128 coefficients raises** on the scan carry dtype.
   Pre-existing and reproduces single-device: an undocumented contract that `vec` be promotable to `.c`'s
   dtype.
 
 ## Closed investigations — don't reopen without reading `NOTES.md`
 
+- **Restacking `ground_locg`'s basis as `(3, N)`** to cut its vector work. It measured no gain: the
+  copy-free form writes the same 51 vectors per iteration, and updating the carry in place adds copies.
+  The writes are set by where a reduction must finish before it scales a vector, not by the layout.
+  Deferring the normalizations instead is capped near 1.07× per solve, and it touches the guards
+  (`NOTES.md`, "a stacked `(3, N)` basis does not cut the vector work").
 - **Preconditioning `sqd`**, and `precond` is deleted. It measured well on a *shifted* operator, but
   `sqd` solves the raw indefinite projected `H` where literal Jacobi fails to converge, and the blocking
   argument is structural: no bound on `H`, however tight, reaches the shift those figures used. Six

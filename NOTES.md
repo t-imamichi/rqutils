@@ -447,6 +447,52 @@ From the since-deleted MLX port. Measured **98.7 ms against the scatter form's 2
 because stacking three huge vectors is two 402 MB temporaries per iteration — the copy this module
 exists to avoid.
 
+### `ground_locg`: a stacked `(3, N)` basis does not cut the vector work (2026-12-23)
+
+The idea was to carry `[x, y, p]` as one `(3, N)` buffer so the Gram and the update read it in fewer
+passes. It was predicted at 8–10 ms of vector work per iteration against 15.7 ms, so 1.3–1.5× per
+`"bcsr"` solve. **Measured: no gain.**
+
+**Setup.** `body()` was rewritten four ways with the same arithmetic and every guard intact. All four
+run in one fixed-iteration driver after the library's seed steps, so only `body()` differs. The operator
+is diagonal (`d * v`) at `2^21` complex, which isolates the vector work. Time per iteration is
+`(T(150) − T(50)) / 100` at `atol = rtol = 0`, over 5 interleaved rounds. Apple M5 Max CPU, jax 0.12.1.
+
+| arm | ms/iter min | vs shipped | full-length writes/iter | temp |
+| --- | --- | --- | --- | --- |
+| shipped `body()` | 14.74 | 1.00× | 51 | 192 MiB |
+| `(3, N)` carry, updated in place, `sum` inner products | 17.46 | 0.84×, 0/5 | 64 (6 copies) | 496 MiB |
+| the same with `dot` inner products (the banned order) | 15.50 | 0.95×, 0/5 | 57 (6 copies) | 400 MiB |
+| `(2, N)` `[x, y]` carry rebuilt each iteration, no copies | 14.42 | 1.02×, 3/5 | 51 | 225 MiB |
+
+Every arm gave the same θ to 1–2 ulp, with honesty `TRUE‖r‖/reported‖r‖` = 1.0000 and `|⟨x|y⟩|` ≈ 1e-24.
+"Writes" counts the loop body's outputs that hold N-sized data, weighted by element count.
+
+- **The write count is fixed by where a reduction must finish before its result scales a vector.**
+  The layout does not change that, which is why the copy-free `(2, N)` arm writes exactly shipped's 51.
+- **Updating the carried buffer in place costs whole-buffer copies.** `w.at[k].set(...)` while the old
+  rows are still read made XLA copy `W` about twice per iteration. That is the same failure as the
+  banned one-matmul `_compute_sas`, reached another way.
+- **None of `body()`'s normalizations is needed against overflow.** The prefilter's was the only one
+  (above). Each iteration has five, in `_project_out` (2), `tmp_p`, `xnext` and `ynext`, and every
+  vector is unit or bounded by `‖A‖`. They exist for the guards: the 0.99 cutoff, the exclusion
+  bound, a unit `x`, and an orthonormal basis.
+- **Where the 51 writes go (shipped HLO):** 7 of the 42 kLoop fusions contain a divide, i.e. a
+  normalization's write. Another 5 are rooted at `real`, likely `|v|²` written out as an f64 vector
+  before a reduction.
+- **Predicted ceilings, unmeasured.** These use about 0.29 ms per full-length write-equivalent
+  (14.7 ms over 51 writes).
+  - Deferring the 7 divisions, as the prefilter's rescale was deferred, would save about 2 ms per
+    iteration. That is 1.15× on the vector work, about 1.07× per `(32, 2)` solve and about 1.03× at
+    `(128, 2)`.
+  - Removing the 5 f64 writes would give 3–4% per `(32, 2)` solve.
+  - Both are at this machine's noise floor. Deferral would also touch the measured guards.
+  - **Not pursued.** The exception is a one-hour check of whether the f64 writes go away by writing
+    the norms as `jnp.vdot`, with no guard touched.
+
+**Reproduction.** No committed script. The arms are in `tmp/sqd-ideas-2026-12-23/stacked.py` (shipped,
+stacked, dot, pair), which is untracked.
+
 ### `ground_locg`: `body_iter1`'s exclusion bound is not `body()`'s specialized
 
 `body_iter1` uses `2|rho| + 1`; `body()` uses `max(diag) + sum(|diag|) + 1`. The general form

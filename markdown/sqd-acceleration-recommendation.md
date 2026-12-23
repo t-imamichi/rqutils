@@ -55,7 +55,9 @@ than every sparse kernel at n=30, a hit rate near 20%, because a sparse kernel's
   fixtures, and the only arm below `"pairs"`' memory. It waits on a packaging decision: prebuilt wheels, or
   compiling at first use with a fallback.
 - **The solver's vector work**, 59–89% of a solve after the row layout (`cpu-kernels.md`, What it means). Profile
-  before touching it; CLAUDE.md's constraints hold: no second solver, and the guards stay.
+  before touching it; CLAUDE.md's constraints hold: no second solver, and the guards stay. Profiled
+  2026-12-23: a stacked `(3, N)` basis measured no gain, and the remaining levers are capped near
+  1.07× per solve (`NOTES.md`, "a stacked `(3, N)` basis does not cut the vector work").
 - **Virtual CPU devices** give `"pairs"` a gain on `type2` and a loss on `type1` (§8): a documentation note at
   most.
 
