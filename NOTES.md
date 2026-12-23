@@ -487,8 +487,14 @@ Every arm gave the same θ to 1–2 ulp, with honesty `TRUE‖r‖/reported‖r�
     `(128, 2)`.
   - Removing the 5 f64 writes would give 3–4% per `(32, 2)` solve.
   - Both are at this machine's noise floor. Deferral would also touch the measured guards.
-  - **Not pursued.** The exception is a one-hour check of whether the f64 writes go away by writing
-    the norms as `jnp.vdot`, with no guard touched.
+  - **Not pursued.**
+- **The f64 writes are free (checked 2026-12-23).** Each is `|v|² = real(v · conj(v))` in a norm,
+  written out before a `ynn_fusion` reduction (XLA CPU's YNNPACK offload). The shipped norm is already
+  at the bandwidth floor. Turning the offload off (`--xla_cpu_experimental_ynn_fusion_type=`) moved
+  one norm 0.561 → 0.544 ms and the loop body 13.76 → 13.66 ms/iter, with writes still 51. `jnp.vdot`
+  is slower (0.69 ms), since XLA CPU's complex dot is slow. The 3–4% prediction was wrong. No
+  committed script reproduces the norm timings; run the loop body with `poc/locg_body_layout.py
+  --arms shipped --hlo` under the flag.
 
 **Reproduction.** `poc/locg_body_layout.py --hlo` gives the table, the write counts and the fusion
 breakdown. A rerun at load average 2–6 measured 0.78×, 0.90× and 1.01× (1/5) for the three arms,
