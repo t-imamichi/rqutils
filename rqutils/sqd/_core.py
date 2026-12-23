@@ -48,7 +48,7 @@ type Vector = np.ndarray[tuple[int], np.dtype[np.inexact]]
 
 
 class EigenpairCheckError(RuntimeError):
-    """:func:`sqd` returned ``converged=True`` for a pair that is not an eigenpair.
+    """:func:`sqd`'s solve returned a pair that is not an eigenpair, or a non-finite eigenvalue.
 
     Distinct from non-convergence, which raises a plain ``RuntimeError``: that one is fixed by raising
     ``maxiter``, this one never is, so a caller retrying on non-convergence must not catch it.
@@ -226,8 +226,9 @@ def sqd(
             finite variational upper bound, indistinguishable from a correct result, so it is never
             returned (``NOTES.md``, "sqd.sqd: non-convergence raises"). Raise ``maxiter``, or loosen
             ``atol`` / ``rtol``, to proceed.
-        EigenpairCheckError: If the solve converged but ``||Hv - Ev||``, recomputed after it without
-            any cached diagonal, exceeds 10x the convergence bound (or the residual floor).
+        EigenpairCheckError: If the eigenvalue is not finite, or if the solve converged but
+            ``||Hv - Ev||``, recomputed after it without any cached diagonal, exceeds 10x the
+            convergence bound (or the residual floor).
         ValueError: If ``states_size`` is smaller than ``states.shape[0]``, or exceeds
             :math:`2^{31} - 1`, the int32 ceiling (beyond it the subspace is silently permuted); or
             if ``states`` has the wrong shape (see ``packed``) or non-binary entries.
@@ -347,6 +348,13 @@ def _checked_eigval(
 ) -> float:
     """The eigenvalue as a host float, after raising on non-convergence or a failed residual check."""
     eigval = float(_host_scalar(result.eigval))
+    # Before the convergence check: callers retry on "did not converge", and a retry cannot help here.
+    if not np.isfinite(eigval):
+        raise EigenpairCheckError(
+            f"LOBPCG returned a non-finite eigenvalue, {eigval!r}: its iterate became zero or not "
+            "finite, which raising `maxiter` or loosening a tolerance cannot fix; please report it "
+            "with the Hamiltonian and states."
+        )
     # Raise here because run_sqd is jitted: an unconverged theta is a finite upper bound, not
     # distinguishable by inspection; markdown/locg.md's I4 hid behind the discarded flag.
     if not bool(_host_scalar(result.converged)):
@@ -370,14 +378,12 @@ def _checked_eigval(
     bound = max(atol, (4.0 * eps if rtol is None else rtol) * (ax_norm + abs(eigval)))
     threshold = _RESIDUAL_SLACK * max(bound, _residual_floor_of(hamiltonian))
     LOG.info("Independent eigen-residual %.3e (threshold %.3e).", residual, threshold)
-    # `not <=` so a NaN residual raises; an infinite eigval makes the threshold infinite too.
-    if not (residual <= threshold and np.isfinite(eigval)):
-        if not np.isfinite(eigval):
-            problem = "The eigenvalue is not finite"
-        elif not np.isfinite(residual):
-            problem = "The eigenvector is zero or not finite"
-        else:
-            problem = "The eigenvector is inconsistent with its eigenvalue"
+    if not residual <= threshold:  # `not <=` so a NaN residual raises too
+        problem = (
+            "The eigenvector is zero or not finite"
+            if not np.isfinite(residual)
+            else "The eigenvector is inconsistent with its eigenvalue"
+        )
         raise EigenpairCheckError(
             f"LOBPCG reported convergence, but the returned pair fails an independent check: "
             f"||Hv - Ev|| recomputed after the solve is {residual:.3e}, against {threshold:.3e} "

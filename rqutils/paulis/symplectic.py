@@ -250,10 +250,11 @@ class PauliSumXZ:
         Raises:
             ValueError: If the Pauli and coefficient sequences differ in length; if the Pauli strings
                 are not all the same length; if ``paulisum`` is neither a tuple nor a
-                ``SparsePauliOp``; or if any coefficient's imaginary part exceeds ``atol`` in absolute
-                value, since a complex coefficient makes the operator non-Hermitian and every consumer
-                of this class assumes Hermiticity. There is no flag to bypass the last check --
-                ``atol`` sets where rounding ends, not whether the check runs.
+                ``SparsePauliOp``; if any coefficient is NaN or infinite; or if any coefficient's
+                imaginary part exceeds ``atol`` in absolute value, since a complex coefficient makes
+                the operator non-Hermitian and every consumer of this class assumes Hermiticity.
+                There is no flag to bypass the last check -- ``atol`` sets where rounding ends, not
+                whether the check runs.
         """
         if isinstance(paulisum, tuple):  # ([paulis], [coeffs])
             paulis, coeffs = paulisum
@@ -289,6 +290,13 @@ class PauliSumXZ:
         else:
             raise ValueError("Unsupported input type")
 
+        # First, or a NaN imaginary part passes the Hermiticity test below (`nan > atol` is False).
+        nonfinite = np.flatnonzero(~np.isfinite(coeffs))
+        if nonfinite.size:
+            raise ValueError(
+                f"Coefficients of Paulis must be finite; coefficient {nonfinite[0]} is "
+                f"{coeffs[nonfinite[0]]} ({nonfinite.size} non-finite in all)."
+            )
         # Non-Hermitian input raises on both ingest paths, tested against `atol` so rounding passes
         # (NOTES.md, "paulis.symplectic.from_paulisum: the Hermiticity tolerance").
         imag = np.abs(coeffs.imag)

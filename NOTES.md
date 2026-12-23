@@ -3120,6 +3120,37 @@ yields the **zero vector**, from which the solver returned `0.0` with `converged
 `xinit=16` on a dimension-16 operator whose true minimum was -1.5. Without the `vspace` check, the
 callable path failed with an opaque "NoneType is not subscriptable".
 
+### ground_locg.ground_locg: a zero or non-finite iterate reported convergence (2026-12-23)
+
+`ground_locg` returned `(0.0, ||v|| = 0, niter=0, converged=True)` for a zero `xinit` on
+`diag(arange(8) - 3)`, whose minimum is -3.0, and `(nan, converged=True)` for a NaN or inf one, with an
+array or a callable `mat`, with or without `prefilter`. The two entries above reached it, the
+prefilter overflow through `sqd` and the out-of-range one-hot through an integer `xinit`; both were
+patched at their own entry, which left every other route open.
+
+- **Mechanism:** `normalize` keeps a zero vector zero, and `_project_out` maps a zero *or NaN* residual
+  to an exact zero (`nan >= 0.99` is False). `_body_iter1` reads `norm_p == 0` as "x already spans
+  the space" and seeds `converged=True`, so the loop never runs.
+- **Contract now:** a zero or non-finite iterate has no Rayleigh quotient, so `theta` is NaN
+  (`_theta_of`), `converged` requires `isfinite(theta)`, and the `while_loop` stops on a NaN `theta`
+  rather than running out `maxiter`. `maxiter=0` reports the seed the same way.
+- **`body()` has no `_theta_of`:** its `x` is a unit `kappa` over an orthonormal `{x, y, p}`, so it is
+  invalid only when `theta` already is. 20,000 `eigenpair_3x3` calls on random, degenerate, zero, inf,
+  NaN and 1e±300 inputs never returned a finite `theta` with a zero or non-finite `kappa`, and the
+  mutant without that line survived every test, so it was removed rather than kept unpinned.
+- **`sqd` raises `EigenpairCheckError` on a non-finite eigenvalue *before* reading `converged`**:
+  callers retry on "did not converge", and no `maxiter` repairs a NaN iterate.
+- **Cost:** no reduction or collective added in `body()` (scalar `isfinite` only); `_body_iter1` passes
+  the norm `normalize` already computed.
+- **A non-finite coefficient is the user's input, not this defect**, so `from_paulisum` rejects it
+  before the solve; otherwise `sqd` blamed its own iterate. A NaN imaginary part had also passed the
+  Hermiticity test (`nan > atol` is False).
+
+**Reproduction:** `TestInvalidIterateIsNotConverged` (seed-step routes, `body()` via an operator that
+turns NaN only past the seed step's span, `maxiter=0`, `debug=True`, and an exact eigenvector start
+that must still converge at `niter=0`) and `TestEigenpairCheck`. Each of the six clauses was
+mutation-tested in place and killed.
+
 ### ground_locg.ground_locg: the rtol_scale key
 
 `rtol_scale` (named `reltol` before 2026-09-01) holds `‖Ax‖ + |θ|`. Once converged `x` is the ground

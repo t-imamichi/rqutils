@@ -298,6 +298,11 @@ def normalize(vector: jax.Array, norm: jax.Array | None = None) -> jax.Array:
     return vector / jnp.where(norm == 0.0, 1.0, norm)
 
 
+def _theta_of(theta: jax.Array, norm: jax.Array) -> jax.Array:
+    """``theta``, or NaN when the iterate it belongs to (of norm ``norm``) is zero or not finite."""
+    return jnp.where(jnp.isfinite(norm) & (norm > 0.0), theta, jnp.nan)
+
+
 def residual_floor(opnorm_bound: float, dtype: DTypeLike) -> float:
     r"""Return the smallest eigen-residual a solve on this operator can reach.
 
@@ -694,6 +699,10 @@ def ground_locg(
         number of gradient descent iterations performed, and whether the convergence criterion was
         met. Check the fourth value rather than comparing the third against ``maxiter``.
 
+        ``converged`` is True only for a finite, nonzero eigenvector. An iterate that becomes zero or
+        not finite -- from such an ``xinit``, or an operator producing inf or NaN -- has no Rayleigh
+        quotient: the iteration stops there and returns ``eigval`` NaN with ``converged=False``.
+
         With ``debug=True`` a fifth element is appended, a dict of stacked per-iteration diagnostics
         keyed ``x``, ``y``, ``r``, ``theta``, ``rho``, ``kappa``, ``sas``, ``rtol_scale`` and
         ``converged``; narrow on ``len(result) == 5``, since a type checker cannot follow the static
@@ -709,7 +718,7 @@ def ground_locg(
             since the vector space cannot be inferred from a callable.
 
             Also if an integer ``xinit`` is out of range (negative included), which would otherwise
-            yield the zero vector and a converged ``0.0`` (``NOTES.md``, "ground_locg.ground_locg:
+            yield the zero vector and an unconverged NaN (``NOTES.md``, "ground_locg.ground_locg:
             the out-of-range one-hot").
 
             Also if ``batch_matvec`` is set while ``mat`` is an array, rather than silently ignoring
@@ -726,7 +735,7 @@ def ground_locg(
             raise ValueError(
                 f"integer xinit {xinit} is out of range for a vector space of dimension {dim}; it "
                 "selects a one-hot vector, so an out-of-range index yields the zero vector and a "
-                "converged 0.0 rather than an error"
+                "NaN eigenvalue rather than an error"
             )
     elif not jnp.issubdtype(jnp.result_type(xinit), jnp.integer) and jnp.ndim(xinit) != 1:
         # Otherwise a (N, 1) xinit fails deep in while_loop on a carry-shape mismatch.
@@ -898,6 +907,7 @@ def _ground_locg_callable(
 
     if maxiter == 0:
         # No iteration is permitted, so report the seed pair.
+        rho_init = _theta_of(rho_init, jnp.linalg.norm(xinit))
         empty = jnp.array(False)
         if debug:
             diagnostics_out = jax.tree.map(
@@ -913,7 +923,7 @@ def _ground_locg_callable(
         )
     else:
         state = jax.lax.while_loop(
-            lambda s: jnp.logical_and(s.niter < maxiter, ~s.converged),
+            lambda s: (s.niter < maxiter) & ~s.converged & jnp.isfinite(s.theta),
             lambda s: _body(ctx, s),
             state,
         )
@@ -999,16 +1009,19 @@ def _body_iter1(ctx, xcurr, rcurr, axcurr, rho):
     theta, kappa = eigenpair_2x2(sas)
     tmp_t = tmp_p * kappa[0] - xcurr * kappa[1]
     tmp_u = xcurr * kappa[0] + tmp_p * kappa[1]
-    xnext = normalize(tmp_u)
+    norm_u = jnp.linalg.norm(tmp_u)
+    theta = _theta_of(theta, norm_u)
+    xnext = normalize(tmp_u, norm_u)
     ynext = normalize(_reorthogonalize(tmp_t, xnext))
     axnext = ctx.matvec(xnext, *ctx.args)
     rnext = axnext - theta * xnext
     # A zeroed residual means {x} already spans the relevant space: seed the flag, not False, or
     # while_loop feeds a zeroed search direction into body()'s Rayleigh-Ritz step.
-    state = _State(niter=0, converged=r_is_zero, theta=theta, x=xnext, y=ynext, r=rnext, ax=axnext)
+    converged = r_is_zero & jnp.isfinite(theta)
+    state = _State(niter=0, converged=converged, theta=theta, x=xnext, y=ynext, r=rnext, ax=axnext)
     diag = (
         _diagnostics(
-            ctx, xnext, ynext, rnext, theta, jnp.insert(kappa, 1, 0.0), converged=r_is_zero
+            ctx, xnext, ynext, rnext, theta, jnp.insert(kappa, 1, 0.0), converged=converged
         )
         if ctx.debug
         else None
@@ -1057,7 +1070,10 @@ def _body(ctx, state):
     scale = jnp.linalg.norm(axnext) + jnp.abs(theta)
     # A zeroed search direction means {x, y} already spans the residual: we are at a stationary
     # point of the Rayleigh quotient and no further iteration can lower theta.
-    converged = jnp.logical_or(norm_rnext < jnp.maximum(ctx.atol, ctx.rtol * scale), p_is_zero)
+    met = jnp.logical_or(norm_rnext < jnp.maximum(ctx.atol, ctx.rtol * scale), p_is_zero)
+    # No _theta_of here: kappa is a unit vector over an orthonormal {x, y, p}, so x is invalid only
+    # when theta already is (NOTES.md, "a zero or non-finite iterate reported convergence").
+    converged = met & jnp.isfinite(theta)
     if ctx.log_level <= logging.DEBUG:
         jax.debug.print("Residual {}, scale {}, converged: {}", norm_rnext, scale, converged)
 

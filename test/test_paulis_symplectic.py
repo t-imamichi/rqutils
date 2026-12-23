@@ -227,6 +227,16 @@ class TestCoefficientDtype:
             PauliSumXZ.from_paulisum(qiskit.quantum_info.SparsePauliOp(["XX"], [1.0 + 1.0j]))
 
 
+    @pytest.mark.parametrize("coeff", [np.nan, np.inf, -np.inf, complex(1.0, np.nan)])
+    def test_a_non_finite_coefficient_raises(self, coeff):
+        """Defect: it reached the solve, and ``sqd`` blamed its own iterate ("please report it").
+
+        Measured: ``(["ZZII", "XXII", "IIZZ"], [1.0, nan, 0.5])`` raised ``EigenpairCheckError``. A NaN
+        imaginary part also passed the Hermiticity test, since ``nan > atol`` is False.
+        """
+        with pytest.raises(ValueError, match="must be finite"):
+            PauliSumXZ.from_paulisum((["ZZ", "XX"], [1.0, coeff]))
+
 class TestHermiticityTolerance:
     """The imaginary-part check is against ``atol``, not exact zero.
 

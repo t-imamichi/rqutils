@@ -482,13 +482,18 @@ class TestGroundLocg:
         assert not bool(converged)
         assert float(eigval) == pytest.approx(normalized @ symmetrize(mat) @ normalized)
 
-    def test_zero_xinit_is_finite(self):
-        """Item A4: the old ``xinit /= norm(xinit)`` had no zero guard and returned NaN."""
+    def test_zero_xinit_is_nan_and_not_converged(self):
+        """Item A4's ``xinit /= norm(xinit)`` returned NaN by accident; its zero guard then gave a converged 0.0.
+
+        A zero vector has no Rayleigh quotient, so NaN is now the contract -- with ``converged=False``,
+        and an eigenvector that stays zero rather than becoming NaN by division.
+        """
         rng = np.random.default_rng(20260804)
         mat = herm(60, rng, complex_=False)
-        eigval, eigvec, _, _ = ground_locg(jnp.asarray(mat), jnp.zeros(60))
-        assert np.isfinite(float(eigval))
-        assert np.all(np.isfinite(np.asarray(eigvec)))
+        eigval, eigvec, _, converged = ground_locg(jnp.asarray(mat), jnp.zeros(60))
+        assert np.isnan(float(eigval))
+        assert not bool(converged)
+        assert not np.any(np.asarray(eigvec))
 
     def test_integer_xinit_one_hot(self):
         """The integer convenience path builds a one-hot vector internally."""
@@ -1418,3 +1423,74 @@ class TestDebugOverloadIsCheckable:
         assert eigval == pytest.approx(-2.0, abs=1e-9), eigval
         # inspect must still report the implementation, not an overload stub.
         assert "log_level" in str(inspect.signature(ground_locg))
+
+
+class TestInvalidIterateIsNotConverged:
+    """A zero or non-finite iterate must return ``eigval`` NaN with ``converged=False``, and stop.
+
+    Defect: ``_project_out`` maps a zero or NaN residual to an exact zero (``nan >= 0.99`` is False),
+    which the seed step's ``r_is_zero`` read as "already an eigenvector". So ``ground_locg`` returned
+    ``(0.0, ||v|| = 0, niter=0, converged=True)`` for a zero ``xinit`` on ``diag(arange(8) - 3)``,
+    whose minimum is -3.0, and ``(nan, converged=True)`` for a NaN or inf one.
+    """
+
+    @staticmethod
+    def _operator():
+        return jnp.diag(jnp.arange(8.0) - 3.0)
+
+    @staticmethod
+    def _seed_routes():
+        mat = jnp.diag(jnp.arange(8.0) - 3.0)
+        return {
+            "zero xinit": (mat, jnp.zeros(8)),
+            "zero xinit, callable": (lambda v: mat @ v, jnp.zeros(8)),
+            "NaN xinit": (mat, jnp.full(8, jnp.nan)),
+            "one inf in xinit": (mat, jnp.zeros(8).at[0].set(jnp.inf)),
+            "NaN operator": (lambda v: mat @ v * jnp.nan, jnp.ones(8)),
+        }
+
+    @pytest.mark.parametrize(
+        "route", ["zero xinit", "zero xinit, callable", "NaN xinit", "one inf in xinit", "NaN operator"]
+    )
+    def test_the_seed_step_reports_it_and_stops(self, route):
+        mat, xinit = self._seed_routes()[route]
+        eigval, _, niter, converged = ground_locg(mat, xinit, maxiter=50)
+        assert np.isnan(float(eigval))
+        assert not bool(converged)
+        assert int(niter) == 0, "the loop must stop on an invalid iterate, not run out maxiter"
+
+    def test_body_reports_it_and_stops(self):
+        """NaN only once ``v`` reaches e2, which the seed step's span {e0, e1} never touches.
+
+        So the seed step is valid and ``body()``'s first iteration is the one that goes NaN.
+        """
+        mat = jnp.diag(jnp.arange(8.0) - 3.0)
+        mat = mat.at[0, 1].set(1.0).at[1, 0].set(1.0).at[1, 2].set(1.0).at[2, 1].set(1.0)
+
+        def nan_past_e1(v):
+            return mat @ v + jnp.where(v[..., 2:3] != 0.0, jnp.nan, 0.0)
+
+        eigval, _, niter, converged = ground_locg(nan_past_e1, 0, vspace=(8, jnp.float64), maxiter=50)
+        assert np.isnan(float(eigval))
+        assert not bool(converged)
+        assert int(niter) == 1
+
+    def test_maxiter_zero_reports_it(self):
+        eigval, _, niter, converged = ground_locg(self._operator(), jnp.zeros(8), maxiter=0)
+        assert np.isnan(float(eigval))
+        assert not bool(converged)
+        assert int(niter) == 0
+
+    def test_debug_never_flags_it(self):
+        """``debug=True`` scans the full ``maxiter`` regardless; no row may claim convergence."""
+        *result, diag = ground_locg(self._operator(), jnp.zeros(8), maxiter=5, debug=True)
+        assert np.isnan(float(result[0]))
+        assert not bool(result[3])
+        assert not np.any(np.asarray(diag["converged"]))
+
+    def test_an_exact_eigenvector_start_still_converges_at_once(self):
+        """The case ``r_is_zero`` exists for: a valid iterate whose residual truly vanishes."""
+        eigval, _, niter, converged = ground_locg(self._operator(), jnp.eye(8)[0], maxiter=50)
+        assert float(eigval) == -3.0
+        assert bool(converged)
+        assert int(niter) == 0
