@@ -370,14 +370,20 @@ def _checked_eigval(
     bound = max(atol, (4.0 * eps if rtol is None else rtol) * (ax_norm + abs(eigval)))
     threshold = _RESIDUAL_SLACK * max(bound, _residual_floor_of(hamiltonian))
     LOG.info("Independent eigen-residual %.3e (threshold %.3e).", residual, threshold)
-    if not residual <= threshold:  # `not <=` so a NaN residual raises too
+    # `not <=` so a NaN residual raises; an infinite eigval makes the threshold infinite too.
+    if not (residual <= threshold and np.isfinite(eigval)):
+        if not np.isfinite(eigval):
+            problem = "The eigenvalue is not finite"
+        elif not np.isfinite(residual):
+            problem = "The eigenvector is zero or not finite"
+        else:
+            problem = "The eigenvector is inconsistent with its eigenvalue"
         raise EigenpairCheckError(
             f"LOBPCG reported convergence, but the returned pair fails an independent check: "
-            f"||Hv - Ev|| recomputed after the solve is {residual:.3e}, above {threshold:.3e} "
-            f"({_RESIDUAL_SLACK:g}x the convergence bound {bound:.3e}). The eigenvector is "
-            f"{'zero or not finite' if np.isnan(residual) else 'inconsistent with its eigenvalue'}, "
-            "which raising `maxiter` or loosening a tolerance cannot fix; please report it with the "
-            "Hamiltonian and states."
+            f"||Hv - Ev|| recomputed after the solve is {residual:.3e}, against {threshold:.3e} "
+            f"({_RESIDUAL_SLACK:g}x the convergence bound {bound:.3e}). {problem}, which raising "
+            "`maxiter` or loosening a tolerance cannot fix; please report it with the Hamiltonian "
+            "and states."
         )
     return eigval
 

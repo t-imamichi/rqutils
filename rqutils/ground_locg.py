@@ -502,7 +502,8 @@ def _chebyshev_prefilter(
     """
 
     def cycle(vec, _):
-        theta = jnp.sum(vec.conjugate() * matvec(vec, *args)).real
+        avec = matvec(vec, *args)
+        theta = jnp.sum(vec.conjugate() * avec).real
         centre = (hi + theta) / 2
         half = (hi - theta) / 2
         # A degenerate interval would divide by zero. It means theta has reached hi, i.e. the iterate
@@ -512,13 +513,11 @@ def _chebyshev_prefilter(
         def term(carry, _):
             previous, current = carry
             nxt = 2.0 * (matvec(current, *args) - centre * current) / half - previous
-            # Unscaled, T_k overflowed float64 at degree 512 (NOTES.md, "the recurrence overflows");
-            # the recurrence is linear, so one scale on the pair keeps its direction.
+            # Unscaled, T_k overflowed float64 at degree 512 (NOTES.md, "the recurrence overflows").
             scale = jnp.linalg.norm(nxt)
-            scale = jnp.where(scale == 0.0, 1.0, scale)
-            return (current / scale, nxt / scale), None
+            return (normalize(current, scale), normalize(nxt, scale)), None
 
-        first = (matvec(vec, *args) - centre * vec) / half
+        first = (avec - centre * vec) / half
         return normalize(jax.lax.scan(term, (vec, first), None, length=degree - 1)[0][1]), None
 
     return jax.lax.scan(cycle, normalize(vector), None, length=cycles)[0]

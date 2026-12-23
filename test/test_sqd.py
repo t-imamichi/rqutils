@@ -952,23 +952,22 @@ class TestEigenpairCheck:
     swapping them is a no-op. Measured here: 5.7e+00 against a threshold of 7.8e-14.
     """
 
-    @pytest.mark.parametrize("matvec", [Matvec.INDICES, *SPARSE_MATVECS])
-    def test_a_sign_flipped_eigenvector_raises_the_subclass(self, matvec, monkeypatch):
-        """Sparse kernels included: their check runs on the host (:class:`TestSparseEigenpairCheck`)."""
+    @staticmethod
+    def _raise_with_corrupted_pair(corrupt, matvec, monkeypatch):
+        """The :class:`EigenpairCheckError` ``sqd`` raises when ``corrupt`` rewrites the solver's pair."""
         import rqutils.sqd._solve as solve_module
 
         real = solve_module.ground_locg
 
-        def flipped(*args, **kwargs):
+        def corrupted(*args, **kwargs):
             eigval, eigvec, iters, converged = real(*args, **kwargs)
-            dominant = jnp.arange(eigvec.shape[-1]) == jnp.argmax(jnp.abs(eigvec))
-            return eigval, jnp.where(dominant, -eigvec, eigvec), iters, converged
+            return *corrupt(eigval, eigvec), iters, converged
 
         rng = np.random.default_rng(20260825)
         strings = real_pauli_strings(6, 8, rng)
         coeffs = rng.normal(size=len(strings))
         states = unique_states(20, 6, rng)
-        monkeypatch.setattr(solve_module, "ground_locg", flipped)
+        monkeypatch.setattr(solve_module, "ground_locg", corrupted)
         run_sqd.clear_cache()  # `ground_locg` is read at trace time
         _run_sparse.clear_cache()
         try:
@@ -978,6 +977,17 @@ class TestEigenpairCheck:
             monkeypatch.undo()
             run_sqd.clear_cache()  # or later tests reuse the defective trace
             _run_sparse.clear_cache()
+        return excinfo
+
+    @pytest.mark.parametrize("matvec", [Matvec.INDICES, *SPARSE_MATVECS])
+    def test_a_sign_flipped_eigenvector_raises_the_subclass(self, matvec, monkeypatch):
+        """Sparse kernels included: their check runs on the host (:class:`TestSparseEigenpairCheck`)."""
+
+        def flipped(eigval, eigvec):
+            dominant = jnp.arange(eigvec.shape[-1]) == jnp.argmax(jnp.abs(eigvec))
+            return eigval, jnp.where(dominant, -eigvec, eigvec)
+
+        excinfo = self._raise_with_corrupted_pair(flipped, matvec, monkeypatch)
         # Callers retry on this substring (non-convergence); a wrong pair must not match it.
         assert "did not converge" not in str(excinfo.value)
 
@@ -988,28 +998,24 @@ class TestEigenpairCheck:
         The shape an overflowing prefilter produced: ``prefilter=(512, 1)`` at ``2^21`` states gave
         eigenvalue 0.0, ``||v|| = 0`` and ``converged=True`` against a true -13.52.
         """
-        import rqutils.sqd._solve as solve_module
 
-        real = solve_module.ground_locg
+        def zeroed(eigval, eigvec):
+            return jnp.zeros((), eigvec.real.dtype), jnp.zeros_like(eigvec)
 
-        def zeroed(*args, **kwargs):
-            _, eigvec, iters, converged = real(*args, **kwargs)
-            return jnp.zeros((), eigvec.real.dtype), jnp.zeros_like(eigvec), iters, converged
+        excinfo = self._raise_with_corrupted_pair(zeroed, matvec, monkeypatch)
+        assert "zero or not finite" in str(excinfo.value)
 
-        rng = np.random.default_rng(20260825)
-        strings = real_pauli_strings(6, 8, rng)
-        coeffs = rng.normal(size=len(strings))
-        states = unique_states(20, 6, rng)
-        monkeypatch.setattr(solve_module, "ground_locg", zeroed)
-        run_sqd.clear_cache()  # `ground_locg` is read at trace time
-        _run_sparse.clear_cache()
-        try:
-            with pytest.raises(EigenpairCheckError, match="zero or not finite"):
-                sqd((strings, coeffs.tolist()), states, matvec=matvec, return_eigvec=False)
-        finally:
-            monkeypatch.undo()
-            run_sqd.clear_cache()  # or later tests reuse the defective trace
-            _run_sparse.clear_cache()
+    def test_an_infinite_eigenvalue_is_named_as_the_fault(self, monkeypatch):
+        """Defect: an inf eigval was reported as a zero or non-finite eigenvector.
+
+        Its threshold is inf too, so with no zero component in ``v`` the check passed it.
+        """
+
+        def infinite(eigval, eigvec):
+            return jnp.full((), jnp.inf, eigvec.real.dtype), eigvec
+
+        excinfo = self._raise_with_corrupted_pair(infinite, Matvec.INDICES, monkeypatch)
+        assert "eigenvalue is not finite" in str(excinfo.value)
 
     def test_the_check_reuses_cached_xsources_but_never_a_cached_diagonal(self):
         """The check must rebuild every diagonal, and must not redo the search when xsources are cached.
