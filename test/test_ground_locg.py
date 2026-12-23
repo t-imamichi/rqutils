@@ -1138,9 +1138,9 @@ class TestChebyshevPrefilter:
         both. The divided rescale it replaced counts the same (``poc/prefilter-rescale.md`` §1).
         """
         got = run_sharded_child("prefilter_collectives")
-        none = dict.fromkeys(("all-gather", "reduce-scatter", "collective-permute"), 0)
-        assert got["bodies"]["step"] == {"all-reduce": [1], **none}
-        assert got["bodies"]["cycle"] == {"all-reduce": [1, 1], **none}
+        for body, reduces in (("step", [1]), ("cycle", [1, 1])):
+            counts = got["bodies"][body]
+            assert counts.pop("all-reduce") == reduces and not any(counts.values()), (body, counts)
         assert got["module"]["all-gather"] == 0
         assert got["out_spec"] == "P('x',)"
 

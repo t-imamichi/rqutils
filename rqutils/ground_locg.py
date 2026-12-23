@@ -516,9 +516,7 @@ def _chebyshev_prefilter(
         half = jnp.where(half == 0.0, 1.0, half)
 
         def term(carry, _):
-            # The pair is (sp * previous, sc * current): each step's 1/norm rides into the next fused
-            # pass rather than two O(N) divisions; unscaled, T_k overflowed float64 at degree 512
-            # (NOTES.md, "the recurrence overflows").
+            # The pair is (sp * previous, sc * current); NOTES.md, "the recurrence overflows".
             previous, current, sp, sc = carry
             nxt = 2.0 * sc * (matvec(current, *args) - centre * current) / half - sp * previous
             norm = jnp.linalg.norm(nxt)

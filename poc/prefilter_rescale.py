@@ -70,8 +70,7 @@ def divided(matvec, args, vector, degree, cycles, hi):
     return jax.lax.scan(cycle, gl.normalize(vector), None, length=cycles)[0]
 
 
-def bcsr(v, *op):
-    return sm._apply_bcsr(v, *op)
+bcsr = sm._apply_bcsr
 
 
 def timed(f, *a):

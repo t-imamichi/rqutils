@@ -4,7 +4,7 @@ import re
 
 import jax
 import jax.numpy as jnp
-from allreduce_count import allreduce_arities
+from allreduce_count import allreduce_arities, while_bodies
 from common import emit, mesh
 from jax.sharding import NamedSharding, PartitionSpec
 
@@ -34,9 +34,8 @@ def main() -> None:
         assert text is not None
         out_spec = str(jax.typeof(prefilter(vec, diag)).sharding.spec)
     bodies = {}
-    for name in set(re.findall(r"while\(.*?body=(%?[\w.\-]+)", text)):
-        start = re.search(rf"^{re.escape(name)} .*\{{$", text, re.MULTILINE).start()  # ty: ignore[missing-union-attribute]
-        body = counts(text[start : text.index("\n}", start)])
+    for hlo in while_bodies(text).values():
+        body = counts(hlo)
         # The per-step scan nests inside the per-cycle one, so the step body is the one with no while.
         bodies["cycle" if body.pop("while") else "step"] = body
     emit({"bodies": bodies, "module": counts(text), "out_spec": out_spec})

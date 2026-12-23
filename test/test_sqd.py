@@ -943,6 +943,15 @@ class TestConvergenceIsReported:
         assert abs(loose - expected) < 1e-4
 
 
+def _flipped(eigval, eigvec, converged):
+    dominant = jnp.arange(eigvec.shape[-1]) == jnp.argmax(jnp.abs(eigvec))
+    return eigval, jnp.where(dominant, -eigvec, eigvec), converged
+
+
+def _zeroed(eigval, eigvec, converged):
+    return jnp.zeros((), eigvec.real.dtype), jnp.zeros_like(eigvec), converged
+
+
 class TestEigenpairCheck:
     """A pair that converged but is not an eigenpair must raise, not return.
 
@@ -980,16 +989,7 @@ class TestEigenpairCheck:
             _run_sparse.clear_cache()
         return excinfo
 
-    @staticmethod
-    def _flipped(eigval, eigvec, converged):
-        dominant = jnp.arange(eigvec.shape[-1]) == jnp.argmax(jnp.abs(eigvec))
-        return eigval, jnp.where(dominant, -eigvec, eigvec), converged
-
-    @staticmethod
-    def _zeroed(eigval, eigvec, converged):
-        return jnp.zeros((), eigvec.real.dtype), jnp.zeros_like(eigvec), converged
-
-    @pytest.mark.parametrize("corrupt", ["_flipped", "_zeroed"])
+    @pytest.mark.parametrize("corrupt", [_flipped, _zeroed], ids=["flipped", "zeroed"])
     @pytest.mark.parametrize("matvec", [Matvec.INDICES, *SPARSE_MATVECS])
     def test_a_converged_non_eigenpair_raises_the_subclass(self, corrupt, matvec, monkeypatch):
         """Sparse kernels included: their check runs on the host (:class:`TestSparseEigenpairCheck`).
@@ -998,7 +998,7 @@ class TestEigenpairCheck:
         states gave eigenvalue 0.0, ``||v|| = 0`` and ``converged=True`` against a true -13.52, and
         passed, since ``||H·0 - 0·0|| = 0`` before the residual was taken per unit ``||v||``.
         """
-        excinfo = self._raise_with_corrupted_pair(getattr(self, corrupt), matvec, monkeypatch)
+        excinfo = self._raise_with_corrupted_pair(corrupt, matvec, monkeypatch)
         # Callers retry on this substring (non-convergence); a wrong pair must not match it.
         assert "did not converge" not in str(excinfo.value)
 

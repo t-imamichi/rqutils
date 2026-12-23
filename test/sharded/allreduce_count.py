@@ -19,11 +19,19 @@ def matvec(vec, diag, off):
     return diag * vec + off * jax.sharding.reshard(nbr, jax.typeof(vec).sharding)
 
 
+def while_bodies(text):
+    """The HLO of every ``while`` loop's body computation, by name."""
+    bodies = {}
+    for name in set(re.findall(r"while\(.*?body=(%?[\w.\-]+)", text)):
+        start = re.search(rf"^{re.escape(name)} .*\{{$", text, re.MULTILINE).start()  # ty: ignore[missing-union-attribute]
+        bodies[name] = text[start : text.index("\n}", start)]
+    return bodies
+
+
 def while_body(text):
     """The HLO of the single ``while_loop``'s body computation: one steady-state iteration."""
-    (name,) = set(re.findall(r"while\(.*?body=(%?[\w.\-]+)", text))
-    start = re.search(rf"^{re.escape(name)} .*\{{$", text, re.MULTILINE).start()  # ty: ignore[missing-union-attribute]
-    return text[start : text.index("\n}", start)]
+    (body,) = while_bodies(text).values()
+    return body
 
 
 def allreduce_arities(text):

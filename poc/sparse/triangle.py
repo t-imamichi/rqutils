@@ -135,8 +135,9 @@ for log2 in options.log2_sizes:
     for pattern in options.patterns:
         ham = PauliSumXZ.from_paulisum(xxz(n, options.delta, *patterns(n)[pattern]))
         x = np.asarray(ham.x)[int(ham.identity_first) :]
-        same = identical(all_rows(x, states_u), triangle(x, states_u))
-        found = sum(len(i) for i, _ in triangle(x, states_u))
+        got = triangle(x, states_u)
+        same = identical(all_rows(x, states_u), got)
+        found = sum(len(i) for i, _ in got)
         times = interleave(
             {
                 "all_rows": lambda x=x, s=states_u: all_rows(x, s),
