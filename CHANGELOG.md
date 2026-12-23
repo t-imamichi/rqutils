@@ -38,6 +38,9 @@ Changes since `dev-0.2.7` (`887e982`).
 
 - **The prefilter's rescale is folded into the next step's pass.** It measured 1.12–1.25× faster on the
   filter and 1.00–1.16× per solve, on `"bcsr"` at `2^21` (`poc/prefilter-rescale.md`).
+- **The `"pairs"`/`"bcsr"` build searches only rows whose highest flipped bit is 0**, so each pair is found
+  once. The pairs are bit-identical; the search runs 1.7× faster at `2^21`, and a solve 1.01–1.02×
+  (`poc/sparse/triangle.md`).
 
 ## dev-0.2.7 (2026-12-14)
 
