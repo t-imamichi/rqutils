@@ -490,8 +490,9 @@ Every arm gave the same θ to 1–2 ulp, with honesty `TRUE‖r‖/reported‖r�
   - **Not pursued.** The exception is a one-hour check of whether the f64 writes go away by writing
     the norms as `jnp.vdot`, with no guard touched.
 
-**Reproduction.** No committed script. The arms are in `tmp/sqd-ideas-2026-12-23/stacked.py` (shipped,
-stacked, dot, pair), which is untracked.
+**Reproduction.** `poc/locg_body_layout.py --hlo` gives the table, the write counts and the fusion
+breakdown. A rerun at load average 2–6 measured 0.78×, 0.90× and 1.01× (1/5) for the three arms,
+with identical write counts and temp sizes.
 
 ### `ground_locg`: `body_iter1`'s exclusion bound is not `body()`'s specialized
 
