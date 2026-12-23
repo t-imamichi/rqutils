@@ -346,7 +346,7 @@ def _solve_sqd(
 def _checked_eigval(
     result: SqdResult, hamiltonian: PauliSumXZ, maxiter: int, atol: float, rtol: float | None
 ) -> float:
-    """The eigenvalue as a host float, after raising on non-convergence or a failed residual check."""
+    """The eigenvalue as a host float, after raising on it being non-finite, unconverged or a failed check."""
     eigval = float(_host_scalar(result.eigval))
     # Before the convergence check: callers retry on "did not converge", and a retry cannot help here.
     if not np.isfinite(eigval):
@@ -378,18 +378,13 @@ def _checked_eigval(
     bound = max(atol, (4.0 * eps if rtol is None else rtol) * (ax_norm + abs(eigval)))
     threshold = _RESIDUAL_SLACK * max(bound, _residual_floor_of(hamiltonian))
     LOG.info("Independent eigen-residual %.3e (threshold %.3e).", residual, threshold)
-    if not residual <= threshold:  # `not <=` so a NaN residual raises too
-        problem = (
-            "The eigenvector is zero or not finite"
-            if not np.isfinite(residual)
-            else "The eigenvector is inconsistent with its eigenvalue"
-        )
+    if not residual <= threshold:  # `not <=` so a NaN residual (a zero eigenvector) raises too
         raise EigenpairCheckError(
             f"LOBPCG reported convergence, but the returned pair fails an independent check: "
-            f"||Hv - Ev|| recomputed after the solve is {residual:.3e}, against {threshold:.3e} "
-            f"({_RESIDUAL_SLACK:g}x the convergence bound {bound:.3e}). {problem}, which raising "
-            "`maxiter` or loosening a tolerance cannot fix; please report it with the Hamiltonian "
-            "and states."
+            f"||Hv - Ev|| per unit ||v||, recomputed after the solve, is {residual:.3e} against "
+            f"{threshold:.3e} ({_RESIDUAL_SLACK:g}x the convergence bound {bound:.3e}). That cannot "
+            "be fixed by raising `maxiter` or loosening a tolerance; please report it with the "
+            "Hamiltonian and states."
         )
     return eigval
 

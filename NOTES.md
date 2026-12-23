@@ -3108,7 +3108,7 @@ which a callable `mat` does not supply. Rescaling every k steps either loses the
 `hi`, or puts a collective inside a conditional.
 
 **The check now reports residuals per unit `||v||`** (`_residual`), so a zero vector gives NaN and raises
-`EigenpairCheckError` ("zero or not finite").
+`EigenpairCheckError`. `ground_locg` now returns a NaN eigenvalue for that iterate first (below).
 
 **Reproduction.** The two regression tests are `test_a_high_degree_does_not_overflow` and
 `test_a_zero_eigenvector_raises_the_subclass`. No committed script reproduces the `2^21` numbers.

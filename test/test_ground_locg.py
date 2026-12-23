@@ -482,19 +482,6 @@ class TestGroundLocg:
         assert not bool(converged)
         assert float(eigval) == pytest.approx(normalized @ symmetrize(mat) @ normalized)
 
-    def test_zero_xinit_is_nan_and_not_converged(self):
-        """Item A4's ``xinit /= norm(xinit)`` returned NaN by accident; its zero guard then gave a converged 0.0.
-
-        A zero vector has no Rayleigh quotient, so NaN is now the contract -- with ``converged=False``,
-        and an eigenvector that stays zero rather than becoming NaN by division.
-        """
-        rng = np.random.default_rng(20260804)
-        mat = herm(60, rng, complex_=False)
-        eigval, eigvec, _, converged = ground_locg(jnp.asarray(mat), jnp.zeros(60))
-        assert np.isnan(float(eigval))
-        assert not bool(converged)
-        assert not np.any(np.asarray(eigvec))
-
     def test_integer_xinit_one_hot(self):
         """The integer convenience path builds a one-hot vector internally."""
         rng = np.random.default_rng(20260804)
@@ -1438,33 +1425,32 @@ class TestInvalidIterateIsNotConverged:
     def _operator():
         return jnp.diag(jnp.arange(8.0) - 3.0)
 
-    @staticmethod
-    def _seed_routes():
-        mat = jnp.diag(jnp.arange(8.0) - 3.0)
-        return {
-            "zero xinit": (mat, jnp.zeros(8)),
-            "zero xinit, callable": (lambda v: mat @ v, jnp.zeros(8)),
-            "NaN xinit": (mat, jnp.full(8, jnp.nan)),
-            "one inf in xinit": (mat, jnp.zeros(8).at[0].set(jnp.inf)),
-            "NaN operator": (lambda v: mat @ v * jnp.nan, jnp.ones(8)),
-        }
-
     @pytest.mark.parametrize(
-        "route", ["zero xinit", "zero xinit, callable", "NaN xinit", "one inf in xinit", "NaN operator"]
+        "route",
+        [
+            pytest.param(lambda a: (a, jnp.zeros(8)), id="zero xinit"),
+            pytest.param(lambda a: (lambda v: a @ v, jnp.zeros(8)), id="zero xinit, callable"),
+            pytest.param(lambda a: (a, jnp.full(8, jnp.nan)), id="NaN xinit"),
+            pytest.param(lambda a: (a, jnp.zeros(8).at[0].set(jnp.inf)), id="one inf in xinit"),
+            pytest.param(lambda a: (lambda v: a @ v * jnp.nan, jnp.ones(8)), id="NaN operator"),
+        ],
     )
     def test_the_seed_step_reports_it_and_stops(self, route):
-        mat, xinit = self._seed_routes()[route]
-        eigval, _, niter, converged = ground_locg(mat, xinit, maxiter=50)
+        """A zero ``xinit`` must also leave the eigenvector zero, not NaN by division (item A4)."""
+        mat, xinit = route(self._operator())
+        eigval, eigvec, niter, converged = ground_locg(mat, xinit, maxiter=50)
         assert np.isnan(float(eigval))
         assert not bool(converged)
         assert int(niter) == 0, "the loop must stop on an invalid iterate, not run out maxiter"
+        if not np.any(np.asarray(xinit)):
+            assert not np.any(np.asarray(eigvec))
 
     def test_body_reports_it_and_stops(self):
         """NaN only once ``v`` reaches e2, which the seed step's span {e0, e1} never touches.
 
         So the seed step is valid and ``body()``'s first iteration is the one that goes NaN.
         """
-        mat = jnp.diag(jnp.arange(8.0) - 3.0)
+        mat = self._operator()
         mat = mat.at[0, 1].set(1.0).at[1, 0].set(1.0).at[1, 2].set(1.0).at[2, 1].set(1.0)
 
         def nan_past_e1(v):

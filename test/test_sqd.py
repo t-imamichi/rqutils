@@ -980,57 +980,44 @@ class TestEigenpairCheck:
             _run_sparse.clear_cache()
         return excinfo
 
+    @staticmethod
+    def _flipped(eigval, eigvec, converged):
+        dominant = jnp.arange(eigvec.shape[-1]) == jnp.argmax(jnp.abs(eigvec))
+        return eigval, jnp.where(dominant, -eigvec, eigvec), converged
+
+    @staticmethod
+    def _zeroed(eigval, eigvec, converged):
+        return jnp.zeros((), eigvec.real.dtype), jnp.zeros_like(eigvec), converged
+
+    @pytest.mark.parametrize("corrupt", ["_flipped", "_zeroed"])
     @pytest.mark.parametrize("matvec", [Matvec.INDICES, *SPARSE_MATVECS])
-    def test_a_sign_flipped_eigenvector_raises_the_subclass(self, matvec, monkeypatch):
-        """Sparse kernels included: their check runs on the host (:class:`TestSparseEigenpairCheck`)."""
+    def test_a_converged_non_eigenpair_raises_the_subclass(self, corrupt, matvec, monkeypatch):
+        """Sparse kernels included: their check runs on the host (:class:`TestSparseEigenpairCheck`).
 
-        def flipped(eigval, eigvec, converged):
-            dominant = jnp.arange(eigvec.shape[-1]) == jnp.argmax(jnp.abs(eigvec))
-            return eigval, jnp.where(dominant, -eigvec, eigvec), converged
-
-        excinfo = self._raise_with_corrupted_pair(flipped, matvec, monkeypatch)
+        ``_zeroed`` is the shape an overflowing prefilter produced: ``prefilter=(512, 1)`` at ``2^21``
+        states gave eigenvalue 0.0, ``||v|| = 0`` and ``converged=True`` against a true -13.52, and
+        passed, since ``||H·0 - 0·0|| = 0`` before the residual was taken per unit ``||v||``.
+        """
+        excinfo = self._raise_with_corrupted_pair(getattr(self, corrupt), matvec, monkeypatch)
         # Callers retry on this substring (non-convergence); a wrong pair must not match it.
         assert "did not converge" not in str(excinfo.value)
 
-    @pytest.mark.parametrize("matvec", MATVECS)
-    def test_a_zero_eigenvector_raises_the_subclass(self, matvec, monkeypatch):
-        """Defect: a zero ``v`` has ``||Hv - Ev|| = 0``, so the check passed it and ``sqd`` returned 0.0.
+    @pytest.mark.parametrize(("value", "converged"), [(np.inf, True), (np.nan, False)])
+    def test_a_non_finite_eigenvalue_raises_before_the_convergence_check(
+        self, value, converged, monkeypatch
+    ):
+        """``(nan, False)`` is ``ground_locg``'s answer to a zero or non-finite iterate.
 
-        The shape an overflowing prefilter produced: ``prefilter=(512, 1)`` at ``2^21`` states gave
-        eigenvalue 0.0, ``||v|| = 0`` and ``converged=True`` against a true -13.52.
+        ``(inf, True)`` passed the residual check, whose threshold was inf too. Either way more
+        ``maxiter`` cannot help, so neither may read as "did not converge", on which callers retry.
         """
 
-        def zeroed(eigval, eigvec, converged):
-            return jnp.zeros((), eigvec.real.dtype), jnp.zeros_like(eigvec), converged
+        def non_finite(eigval, eigvec, _):
+            return jnp.full((), value, eigvec.real.dtype), eigvec, jnp.array(converged)
 
-        excinfo = self._raise_with_corrupted_pair(zeroed, matvec, monkeypatch)
-        assert "zero or not finite" in str(excinfo.value)
-
-    def test_an_infinite_eigenvalue_is_named_as_the_fault(self, monkeypatch):
-        """Defect: an inf eigval was reported as a zero or non-finite eigenvector.
-
-        Its threshold is inf too, so with no zero component in ``v`` the check passed it.
-        """
-
-        def infinite(eigval, eigvec, converged):
-            return jnp.full((), jnp.inf, eigvec.real.dtype), eigvec, converged
-
-        excinfo = self._raise_with_corrupted_pair(infinite, Matvec.INDICES, monkeypatch)
+        excinfo = self._raise_with_corrupted_pair(non_finite, Matvec.INDICES, monkeypatch)
         assert "non-finite eigenvalue" in str(excinfo.value)
-
-    def test_a_nan_unconverged_eigenvalue_is_not_reported_as_non_convergence(self, monkeypatch):
-        """``ground_locg``'s answer to a zero or non-finite iterate: NaN with ``converged=False``.
-
-        Callers retry on "did not converge", and more ``maxiter`` cannot repair a NaN iterate, so this
-        must raise the subclass before the convergence check is read.
-        """
-
-        def invalid(eigval, eigvec, converged):
-            return jnp.full((), jnp.nan, eigvec.real.dtype), eigvec, jnp.array(False)
-
-        excinfo = self._raise_with_corrupted_pair(invalid, Matvec.INDICES, monkeypatch)
         assert "did not converge" not in str(excinfo.value)
-        assert "non-finite eigenvalue" in str(excinfo.value)
 
     def test_the_check_reuses_cached_xsources_but_never_a_cached_diagonal(self):
         """The check must rebuild every diagonal, and must not redo the search when xsources are cached.
