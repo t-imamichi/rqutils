@@ -3,7 +3,8 @@
 **Status: spike complete, formulation verified, integration not recommended.** Probes are
 `examples/scaling/poc_sdp_lower_bound.py` (level 1) and `examples/scaling/poc_sdp_level2.py`
 (level 2, the chain-structured variants, and the 100-qubit scaling arm). Everything below is measured
-on this machine unless labelled otherwise.
+on this machine unless labelled otherwise. The probes and `rqutils/product.py` were deleted with the
+`product` branch on 2026-12-23, so no committed script reproduces these numbers.
 
 ## Why this was asked
 

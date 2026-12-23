@@ -8,7 +8,7 @@ the mistake unrepresentable) rather than documentary.
 verified against the source here rather than trusted. Two exclusions:
 
 * `rqutils/qprint.py` -- excluded at the user's instruction, unaudited.
-* `rqutils/product.py` -- not on this branch. Its `Solution.lower_bound` is *not* a lower bound on
+* `rqutils/product.py` -- deleted with the `product` branch (2026-12-23). Its `Solution.lower_bound` is *not* a lower bound on
   `lambda_min` (measured above it at n=4, 6, 8, so `H - lower_bound*I` is still indefinite); that one is
   recorded in `markdown/sdp-lower-bound.md`, which is where the measurement lives.
 

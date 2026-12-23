@@ -44,9 +44,9 @@ When a rule needs evidence, it points there rather than restating it.
 - **`git branch -r --contains <sha>` plus `git reflog show origin/<branch>` is the reliable check**
   before amending, rebasing, or any force-push. The reflog distinguishes `update by push` from a fetch.
 - **`dev` is the only live branch.** `main` is the PR target and a strict ancestor holding nothing
-  unique. `metal` and `product` are stale reference branches — do not merge them, and do not delete
-  them: `metal` alone holds the segment-sum diagonal builder for ragged X groups. Both are *ahead* of
-  `dev` in commit count, which makes them look like pending work; they are not.
+  unique. `metal` is a stale reference branch — do not merge it, and do not delete it: it alone holds
+  the segment-sum diagonal builder for ragged X groups. It is *ahead* of `dev` in commit count, which
+  makes it look like pending work; it is not. A closed idea's record is its note, not a kept branch.
 - **Integrate with `git merge --ff`**, not `--no-ff`. Older history shows merge commits; that is not the
   convention to follow.
 - **`origin/main` holds a commit local `main` lacks** (`ec93bf2`, a docs-URL change in `pyproject.toml`).
@@ -648,7 +648,7 @@ Downstream-visible breaks and hard limits. `CHANGELOG.md` carries each of these 
   is a rank-0 array whose sharding still names the whole mesh. Fixed, but the shape recurs: `jax.reshard`
   does **not** help (the spec is already `P()` — the problem is addressability, not layout), and the fix
   must stay non-collective so a rank on another branch cannot deadlock. `main` and `metal` still carry the
-  unfixed line (`product` predates the module and has no `sqd.py`).
+  unfixed line.
 - **`ground_locg` returns `eigval` NaN with `converged=False` for a zero or non-finite iterate**, where
   a zero `xinit` returned a converged `0.0`. `from_paulisum` raises on a non-finite coefficient. Rule and
   reasons: the `converged` bullet under `ground_locg.py` above.
