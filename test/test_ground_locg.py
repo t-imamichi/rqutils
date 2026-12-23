@@ -1130,6 +1130,20 @@ class TestChebyshevPrefilter:
                     f"({plain} -> {filtered})"
                 )
 
+    def test_one_reduction_per_step_and_no_gather_on_a_mesh(self):
+        """Each step's rescale is one norm, and the deferred scales are scalars needing no collective.
+
+        Counted as all-reduce *operands*: XLA's combiner merged a second per-step norm, and a scalar
+        read off the sharded vector, into the one all-reduce (arity 3 and 2), so an op count passed
+        both. The divided rescale it replaced counts the same (``poc/prefilter-rescale.md`` §1).
+        """
+        got = run_sharded_child("prefilter_collectives")
+        none = dict.fromkeys(("all-gather", "reduce-scatter", "collective-permute"), 0)
+        assert got["bodies"]["step"] == {"all-reduce": [1], **none}
+        assert got["bodies"]["cycle"] == {"all-reduce": [1, 1], **none}
+        assert got["module"]["all-gather"] == 0
+        assert got["out_spec"] == "P('x',)"
+
 
 class TestAllReduceCount:
     """``body()`` runs 12 chained all-reduces per iteration on a mesh, not 13.

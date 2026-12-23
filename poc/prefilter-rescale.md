@@ -20,8 +20,11 @@ Both forms take one norm per step and keep three live O(N) vectors (the scales a
 stored vector is one step's output, so nothing grows across steps, and degree 512 stays finite exactly
 as in `divided`. The recurrence is linear, so the deferred form changes only the rounding.
 
-Under 4 virtual devices with `P('x')` vectors, both compile to 4 all-reduces and no all-gather, and the
-output keeps `P('x')`. That check was a throwaway, and no committed script runs it.
+Under 4 virtual devices with `P('x')` vectors, both compile to one single-operand all-reduce per step
+and two per cycle (θ, the final `normalize`), with no all-gather, and the output keeps `P('x')`.
+`TestChebyshevPrefilter.test_one_reduction_per_step_and_no_gather_on_a_mesh` pins it
+(`test/sharded/prefilter_collectives.py`). It counts operands: XLA's combiner merged a second per-step
+norm into the same all-reduce, so an op count passed it.
 
 ## 2. Measured, `"bcsr"` at `2^21`
 
