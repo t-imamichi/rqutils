@@ -516,14 +516,19 @@ def _chebyshev_prefilter(
         half = jnp.where(half == 0.0, 1.0, half)
 
         def term(carry, _):
-            previous, current = carry
-            nxt = 2.0 * (matvec(current, *args) - centre * current) / half - previous
-            # Unscaled, T_k overflowed float64 at degree 512 (NOTES.md, "the recurrence overflows").
-            scale = jnp.linalg.norm(nxt)
-            return (normalize(current, scale), normalize(nxt, scale)), None
+            # The pair is (sp * previous, sc * current): each step's 1/norm rides into the next fused
+            # pass rather than two O(N) divisions; unscaled, T_k overflowed float64 at degree 512
+            # (NOTES.md, "the recurrence overflows").
+            previous, current, sp, sc = carry
+            nxt = 2.0 * sc * (matvec(current, *args) - centre * current) / half - sp * previous
+            norm = jnp.linalg.norm(nxt)
+            inv = 1.0 / jnp.where(norm == 0.0, 1.0, norm)
+            return (current, nxt, sc * inv, inv), None
 
         first = (avec - centre * vec) / half
-        return normalize(jax.lax.scan(term, (vec, first), None, length=degree - 1)[0][1]), None
+        one = jnp.ones((), first.real.dtype)
+        final = jax.lax.scan(term, (vec, first, one, one), None, length=degree - 1)[0][1]
+        return normalize(final), None
 
     return jax.lax.scan(cycle, normalize(vector), None, length=cycles)[0]
 

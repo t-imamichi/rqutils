@@ -1456,7 +1456,9 @@ class TestInvalidIterateIsNotConverged:
         def nan_past_e1(v):
             return mat @ v + jnp.where(v[..., 2:3] != 0.0, jnp.nan, 0.0)
 
-        eigval, _, niter, converged = ground_locg(nan_past_e1, 0, vspace=(8, jnp.float64), maxiter=50)
+        eigval, _, niter, converged = ground_locg(
+            nan_past_e1, 0, vspace=(8, jnp.float64), maxiter=50
+        )
         assert np.isnan(float(eigval))
         assert not bool(converged)
         assert int(niter) == 1

@@ -3103,6 +3103,11 @@ unchanged, and the output was normalized anyway. It costs one reduction per matv
 `"bcsr"` `(32, 2)` solve at `2^21`, the cheapest matvec and so the worst case (3.82–3.88 against
 3.90–3.95 s on `type1`, alternating processes against a `dev` worktree, load average up to 10).
 
+**The rescale is now deferred** into the next step's fused pass, which carries `(previous, current, sp,
+sc)` and drops two O(N) divisions per step at the same norm count. On `"bcsr"` at `2^21` it measured
+1.12–1.25× on the filter and 1.00–1.16× per solve, with equal iteration counts and eigenvalues within
+7e-15 (`poc/prefilter-rescale.md` §2).
+
 The Zhou–Saad scaled filter needs no reduction, but it scales by `T_k` at a true lower bound on `λ_min`,
 which a callable `mat` does not supply. Rescaling every k steps either loses the guarantee when θ nears
 `hi`, or puts a collective inside a conditional.

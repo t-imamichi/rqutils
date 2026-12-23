@@ -444,6 +444,12 @@ every `apply_*` in `sqd/` passes `out_sharding=jax.typeof(vec).sharding`.
 - **Both arms are guarded against accept-anything** (`rtol >= 0.5`, `atol >= Σ|c_k|`), and a below-floor
   `atol` raises **only when `rtol == 0`** — with a live relative arm it is harmless, and rejecting it
   would fire on correct input. The floor is `4·eps·Σ|c_k|`, exposed as `residual_floor`.
+- **`converged` requires a finite θ.** A zero or non-finite iterate has no Rayleigh quotient, so the
+  seed step sets θ to NaN (`_theta_of`), the flag needs `isfinite(θ)` and the loop stops on a NaN θ;
+  `sqd` raises `EigenpairCheckError` on it *before* reading `converged`. `body()` has no `_theta_of` on
+  purpose — its `x` is invalid only when θ already is. Without the seed-step guard a zero `xinit`
+  returned a converged `0.0` (`NOTES.md`, "ground_locg.ground_locg: a zero or non-finite iterate
+  reported convergence").
 
 **`prefilter` needs `prefilter_hi`, a true upper bound on `λ_max`, and there is no way to compute one
 from matvecs.** Kuczyński–Woźniakowski (1992) prove it. The array path derives Gershgorin automatically;
