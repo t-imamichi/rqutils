@@ -129,3 +129,40 @@ checked against `origin/main`'s source.
   exist only there.
 - [ ] Each PR gets a regression test that fails on `main` as it is: an independent reference, not
   self-consistency (`CLAUDE.md`, Writing tests).
+
+## 5. int64 indices
+
+Two ceilings, and they bind at very different sizes (`poc/fulqrum.md` §8, `markdown/scaling-beyond-int32.md`
+§1):
+
+- **Stored entries**: `_check_entries` (`rqutils/sqd/_sparse.py:78`) raises once `"pairs"`/`"bcsr"`
+  store more than 2^31 − 1, suggesting `Matvec.INDICES`. This is the realistic one. At `type2`'s 11
+  entries per row it binds near 1.95×10⁸ states, 11× below the cap on `N`.
+- **States**: `N ≤ 2^31 − 1` (`_MAX_STATES`), at `uniquify_states`' iota, `get_xsource`'s positions and
+  every index table. Lifting it only pays across nodes: 2^31 states hold ~240 GB of solver vectors.
+
+**Entries first, chosen per solve.** Follow Fulqrum's pattern. The count is known on the host before the
+jitted solve, so pick int32 or int64 statically from it, at one extra compiled variant. Below the ceiling,
+the int32 path stays byte-identical.
+
+- [ ] Find which arrays must widen. Columns and rows stay below `N`, so only the entry offsets need
+  int64: `"bcsr"`'s `indptr`, and `"pairs"`' chunk offsets and build accumulators. Then check two
+  things:
+  - whether jaxlib's `BCSR` accepts an int64 `indptr` with int32 `indices`. SciPy requires one dtype
+    for both, which would cost +4 B per entry (+20% on a complex `"bcsr"` operator) rather than +4 B per
+    row;
+  - whether the cuSPARSE lowering (item 1) accepts it, since it is documented for int32 indices.
+- [ ] Replace `_check_entries`' raise with the dtype choice, keeping a raise for anything that cannot
+  widen.
+- [ ] Test the switch without a 2^31-entry fixture: patch the threshold down in a fresh subprocess,
+  assert the int64 arm is taken (`memory_analysis` or the lowered text), and check the energy against
+  the int32 arm. Then make one real run past 2^31 entries on a large-memory node.
+- [ ] Mirror Fulqrum's memory check: compute the operator's bytes for the chosen dtypes before
+  allocating, and raise rather than run out.
+
+**States only if the target needs it.** `scaling-beyond-int32.md` §1 makes it a static `index_dtype`
+defaulting to int32, never a global switch: `xsource` doubles per state per X group, and the gather
+kernels are memory-bound.
+
+- [ ] Defer until a workload needs N > 2^31 − 1 across nodes. Check that document's §5 first: there,
+  cutting `J` mattered before raising `N`.
