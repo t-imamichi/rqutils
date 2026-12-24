@@ -166,3 +166,62 @@ kernels are memory-bound.
 
 - [ ] Defer until a workload needs N > 2^31 − 1 across nodes. Check that document's §5 first: there,
   cutting `J` mattered before raising `N`.
+
+## 6. A small Qiskit-native `sqd`: Lanczos + `"bcsr"` only
+
+The end state items 1 and 3 point to. This is a clean break (no compatibility shims), and `rqutils.sqd`
+migrates to it rather than living beside it: the MLX port is the precedent for not keeping two solver
+implementations. It is about 550 lines against today's ~3,500 for the same job.
+
+**Gates**: item 1 (`BCSR` reaches cuSPARSE on the GPU), and item 3's gates (spinchain's Hamiltonian,
+sharded timing). Until both pass, build it as a prototype and A/B it against `sqd`.
+
+**Public surface: two functions, Qiskit types in and out.**
+
+- `ground(H: SparsePauliOp, states, *, rtol, atol, maxiter) -> (energy, vector, basis)`
+- `expvals(ops: Sequence[SparsePauliOp], basis, vector)`: spinchain's many-observable contraction (87
+  operators at n=30, 8–21% of a run), each operator a BCSR built once.
+- No `Matvec`, `prefilter`, `batch_matvec`, `debug` or `packed`. The `(labels, coeffs)` input form goes.
+
+**`PauliSumXZ` is removed, not redesigned.** With one host-built kernel, the Pauli form never reaches
+the device:
+
+- [ ] Read `SparsePauliOp`'s `paulis.x`, `paulis.z`, `paulis.phase` and `coeffs` directly. The math is
+  already Qiskit's, `P = (-i)^{q} Z^z X^x` with `q` = label phase + `popcount(x & z)`, and
+  `paulis.x[:, q]` is qubit `q`, so nothing is reversed. A matrix element is
+  `⟨s ⊕ x| c P |s⟩ = c · (-i)^{phase + popcount(x&z)} · (-1)^{popcount(z & (s ⊕ x))}`.
+- [ ] Group by X inside the build (`np.unique(x, axis=0, return_inverse=True)`).
+- [ ] Drop everything only the dense kernels needed: the Z-group rectangle, `num_real_groups`,
+  `term_counts`, `identity_first`, `zfree_first`, the pad bit, `255` fillers and the decode shift.
+  Several `CLAUDE.md` silent-wrong-answer rules go with them.
+- [ ] Move `from_paulisum`'s checks (Hermitian, finite coefficients) into the build, porting its tests.
+- [ ] Use float64 `data` when no term has an odd number of Y factors, complex128 otherwise. It must match
+  the vector's dtype, or jaxlib silently skips its CSR call.
+
+**States in `BitArray`'s layout.**
+
+- [ ] Accept Qiskit's `BitArray` directly, plus a bool `[N, n]` array where column `q` is qubit `q`,
+  packed once into the same layout. The layout is packed big-endian bytes with bit 0 in the last byte's
+  low bit; verify it first with a round trip against `BitArray.get_bitstrings()`.
+- [ ] Sort, deduplicate and search the rows as fixed-width byte strings. In that layout `memcmp` order is
+  numeric order. Use `uint64` keys as a fast path for `n ≤ 64`.
+- [ ] Return the basis in the same layout. A `BitArray` is indexed by classical bit, so the qubit map
+  stays the caller's.
+
+**Kept, ported with their tests:**
+
+- [ ] The host pair search with the triangle trick (`_search_pairs`). Port it rather than re-derive it:
+  it holds the sorted-states, key-width and 8-byte-boundary invariants.
+- [ ] The Lanczos with `verify` plus the fresh restart, at `M + 3` vectors (item 3).
+- [ ] An independent residual check after the solve.
+
+**Open:**
+
+- [ ] **Mesh.** `"bcsr"` has no sharded form, and spinchain uses a mesh. Either design a
+  row-partitioned BCSR, tested on real processes, or the package is single-device. This is the deciding
+  design question: keeping `"pairs"` for the mesh breaks "only `bcsr`".
+- [ ] **Memory.** `"bcsr"` stores every entry. At `type2`'s density it is 0.22–0.23× `"tables"` on a CPU,
+  but a denser Hamiltonian has no fallback kernel.
+- [ ] **`svsim`** also uses `PauliSumXZ` to compile gates. Give it its own small form, or leave it out of
+  this package.
+- [ ] **Degeneracy** (spinchain's D2) is unsolved by either solver.
