@@ -98,32 +98,73 @@ workspace, `ncv + 4` — a formula, not a measurement.
 
 ## 5. A JAX Lanczos on the same operator
 
-`poc/jax_lanczos.py`: a Krylov–Schur thick-restart Lanczos, one jitted `while_loop`, one matvec per step,
-classical Gram–Schmidt twice per step, convergence by the Ritz estimate against `ground_locg`'s
-`rtol·(|θ| + ‖Ax‖)` at 4 eps. `jlM:K` keeps `K` Ritz vectors of an `M`-vector basis at each restart. Same
-harness and operator as §4 (`--ncv 8 20`), so no host copy per matvec here, unlike ARPACK:
+`poc/jax_lanczos.py`: a Krylov–Schur thick-restart Lanczos in one jitted `while_loop`, one matvec per
+step, classical Gram–Schmidt twice per step. `jlM:K` keeps `K` Ritz vectors of an `M`-vector basis at
+each restart. Convergence is `ground_locg`'s test, `‖r‖ < rtol·(|θ| + ‖Ax‖)` at 4 eps: the Ritz estimate
+only nominates, one matvec recomputes `r` and decides (`verify`), and a failed check restarts from the
+Ritz vector alone (§5.2 has why). Same harness and operator as §4 (`--ncv 8 20`), with no host copy per
+matvec, unlike ARPACK:
 
 | case | `locg` + prefilter | `jl6:2` | `jl8:3` | `jl12:4` | `eigsh20` |
 | --- | --- | --- | --- | --- | --- |
-| `type1` `2^19` | 238 mv, 0.534 s | 62 mv, 1.60× | 58 mv, 1.46× | 52 mv, 1.18× | 61 mv, 0.93× |
-| `type1` `2^21` | 331 mv, 2.173 s | 62 mv, 2.00× | 58 mv, 1.74× | 60 mv, 1.17× | 61 mv, 1.04× |
-| `type2` `2^19` | 460 mv, 1.193 s | 74 mv, 2.78× | 73 mv, 2.45× | 68 mv, 1.93× | 61 mv, 2.07× |
-| `type2` `2^21` | 565 mv, 5.339 s | 94 mv, 2.64× | 83 mv, 2.54× | 76 mv, 1.99× | 71 mv, 2.10× |
-| `O(N)` vectors | 9.0 | 14.0 | 18.0 | 26.0 | 24 (formula) |
+| `type1` `2^19` | 238 mv, 0.528 s | 63 mv, 1.65× | 59 mv, 1.50× | 53 mv, 1.22× | 61 mv, 0.93× |
+| `type1` `2^21` | 331 mv, 2.201 s | 63 mv, 2.02× | 59 mv, 1.75× | 61 mv, 1.19× | 61 mv, 1.06× |
+| `type2` `2^19` | 460 mv, 1.195 s | 75 mv, 2.80× | 88 mv, 2.16× | 69 mv, 1.96× | 61 mv, 2.08× |
+| `type2` `2^21` | 565 mv, 5.465 s | 95 mv, 2.77× | 84 mv, 2.66× | 77 mv, 2.14× | 71 mv, 2.22× |
+| `O(N)` vectors | 9.0 | **9.0** | 12.0 | 17.0 | 24 (formula) |
 
-Energies agree with `locg` to 3.9e-14 and every recomputed residual is 5e-15–4e-14.
+Energies agree with `locg` to 2.8e-14 and every recomputed residual is 5e-15–2.9e-14, each under its
+own tolerance.
 
-- **The smallest basis wins**: `jl6:2` is 1.60–2.78× faster than `locg` + prefilter, on both fixtures,
-  so on-device Lanczos wins even where host ARPACK did not (`type1`). A larger `M` saves a few matvecs
-  and loses more to the per-step projection against the whole basis.
-- **Memory is `2(M + 1)` vectors, measured by XLA** (temp plus arguments less the operator): 14 at
-  `jl6:2` against `locg`'s 9. The floor is about `M + K + 3`; the remaining excess is one copy of the
-  basis the loop body's output makes into the carry. Two earlier forms held more: `conj(V) @ w`
-  materialized a conjugated basis (`conj(V @ conj(w))` does not), and a restart by in-place updates or a
-  first cycle outside the loop each added a copy, 27 vectors at `M = 8` before those fixes.
-- **The Ritz estimate understates the true residual 2.5–17× at the floor**, checked against a dense
-  `eigvalsh` reference at small `N` (true residual still ~1e-13). No committed script reproduces this
-  check. It is float64 only; the float32 honesty test of Open 1 is not run.
+- **`jl6:2` is 1.65–2.80× faster than `locg` + prefilter at the same 9 vectors**, on both fixtures, so
+  the matched-memory comparison `CLAUDE.md` asks for goes to Lanczos here. A larger `M` saves a few
+  matvecs and loses more to projecting against the whole basis.
+
+### 5.1 Memory: `M + 3` vectors
+
+XLA's `memory_analysis`, temp plus arguments less the operator: `M + 3`, the basis's `M + 1` rows and
+two working vectors. The compiled loop holds no basis-sized copy. Four forms held more, each found in the
+optimized HLO:
+
+| form | `jl6:2` vectors |
+| --- | --- |
+| first cycle outside the loop, `conj(V) @ w` | 27 at `M = 8` |
+| `conj(V @ conj(w))` (no conjugated copy of the basis) | 26 at `M = 8` |
+| one loop; restart as one `(M+1, M+1) @ basis` product | 14, `2(M + 1)`: old and new basis live together |
+| restart writing rows in place, `basis[:M]` contracted | 20: the slice materialized, and two updates forced a copy |
+| **one update of the `K + 1` head rows, the dot over the whole basis, stale rows masked out of each projection** | **9** |
+
+### 5.2 Float32: the Ritz estimate overclaims, and a verified solve needs a fresh restart
+
+`poc/lanczos_f32.py`: the same operator and vector in complex64, 4 start vectors (uniform, 3 random
+complex) × 2 fixtures, at `rtol` 4, 1 and 0.5 float32 eps. Honesty is the true residual, recomputed in
+float32 from the returned pair, over the tolerance `converged` claims; above 1 the flag is false. The
+float64 residual of the same pair is 0.59–1.61× the float32 one, so the verdicts below are about
+float32 arithmetic. Worst honesty of a
+`converged=True` result, 8 cases per cell, `2^16` / `2^19`:
+
+| `rtol` | `locg` + prefilter | Lanczos, estimate only | Lanczos, `verify` + fresh restart |
+| --- | --- | --- | --- |
+| 4 eps | 0.94 / 0.89 | 1.03 / 0.95 | 0.85 / 0.95 |
+| 1 eps | 0.93 / 0.98 | 2.69 / 3.26 | 0.99 / 1.01 |
+| 0.5 eps | 1.07 / 1.06 | 3.97 / 6.52 | 1.05 / 1.00 |
+
+No arm refused a case. Matvecs at 0.5 eps: `locg` 142–526 / 127–205, the verified Lanczos 46–583 /
+42–184 (`jl6:2` 46–89 / 42–80).
+
+- **The estimate alone is the `Ax`-reuse defect in another solver.** It understates the true residual up
+  to 85×, never refuses, and near the floor reports convergence 2–6.5× above the tolerance — at 4 eps
+  too (1.03, `jl6:2`). In float64 it overclaimed at `sqd`'s default: `jl8:3` on `type2` `2^19`
+  reported converged with a residual 1.28× its tolerance.
+- **Verification without the fresh restart is honest but stalls.** A first `verify` refused 3–7 of 8
+  cases per arm at 1 eps and 7–8 of 8 at 0.5 eps in float32, the residual drifting *up* to 1–2e-5 over 4000
+  matvecs; in float64 it burned the whole budget at 3.2e-14 against a 2.9e-14 tolerance where `locg`
+  reached 1.9e-14. Restarting from the Ritz vector alone after a failed check clears the recurrence's
+  accumulated error: that float64 case converges in 88 matvecs at 1.1e-14, and no float32 case refuses.
+- **The verified solve's floor matches `ground_locg`'s** (honesty ≤ 1.05 against 1.07 at 0.5 eps), at
+  +1 matvec per solve where the first check passes (+3%).
+- A Rayleigh-quotient θ from the verifying matvec, tried first, did not lower the floor (one refusal
+  fewer in 16) and was dropped.
 
 ## 6. `"onthefly"` against Fulqrum's matrix-free mode
 
@@ -190,9 +231,10 @@ index table, and only pays across nodes: `2^31` states hold ~240 GB of solver ve
   1.74 GiB, 3.10 against 2.65 GiB at `2^21`), and beats its matrix-free mode ~2×.
 - **Per thread `sqd` is ahead** (§2); the gap is OpenMP and the eigensolver's matvec count.
 - **The eigensolver is the larger lever**: 3.9–8.0× fewer matvecs, and on the device a JAX Lanczos
-  turns that into 1.60–2.78× per solve on both fixtures, at 14 vectors against 9 (§5). With §3's build
+  turns that into 1.65–2.80× per solve on both fixtures at the same 9 vectors, honest in float32 once it
+  verifies its convergence and restarts fresh on a failed check (§5). With §3's build
   and check that would put `type1` `2^21` near Fulqrum's all-core 2.63 s — estimated, not measured. Not
-  yet a case for replacing `ground_locg`: CPU only, float64 only, unsharded, one Hamiltonian family.
+  yet a case for replacing `ground_locg`: CPU only, unsharded, outside `sqd`, one Hamiltonian family.
 - **`"onthefly"` is 12–123× behind Fulqrum's matrix-free mode** (§6), and the gap grows with `N`: the
   binary search is the one Fulqrum idea that bears on it.
 - **Across nodes neither is measured faster than one node.** `sqd`'s multi-node runs shard memory and
@@ -202,10 +244,10 @@ index table, and only pays across nodes: `2^31` states hold ~240 GB of solver ve
 
 ## 10. Open
 
-1. **The JAX Lanczos beyond §5**: the last basis copy (`2(M + 1)` towards `M + K + 3`), GPU timing,
-   sharding (the projections' reductions are collectives), through `sqd` end to end, and the float32
-   residual-honesty test that closed `Ax` reuse (`NOTES.md`, "Reusing `Ax`"), since a Lanczos recurrence
-   carries its residual too. `CLAUDE.md` requires that measurement before any switch.
+1. **The JAX Lanczos beyond §5**: GPU timing, sharding (the projections' reductions are collectives,
+   and it cannot use `batch_matvec`), through `sqd` end to end, other Hamiltonians, and `ground_locg`'s
+   guard contracts (a zero or non-finite start, a zero `β`, `debug`). A restart cap or a stagnation stop
+   for a tolerance below the floor is untested: no case here reached one.
 2. **PRIMME**, which the paper's chemistry runs used (`PRIMME_LOBPCG_OrthoBasis` with a dynamic-shift
    Jacobi preconditioner), is not installed or tested; the shift there comes from the running Ritz value,
    which is not one of the bound-derived shifts `NOTES.md` closes — unchecked whether any of its six
@@ -221,7 +263,8 @@ index table, and only pays across nodes: `2^31` states hold ~240 GB of solver ve
 | --- | --- | --- |
 | `poc/fulqrum_compare.py` | §1–§2, §6: whole solves of `sqd` and Fulqrum, one subprocess per arm, with RSS | `--fulqrum-python` (required), `--num-qubits` 60, `--patterns` type1–4, `--delta` 0.5, `--log2-sizes` 17 19 21, `--arms` sqd-bcsr sqd-pairs fq-csr fq-free (any `sqd-<Matvec>`), `--repeats` 3, `--threads` |
 | `poc/lanczos_vs_locg.py` | §4–§5: `ground_locg` against ARPACK and the JAX Lanczos on one `"bcsr"` operator | `--num-qubits` 60, `--patterns` type1 type2, `--delta` 0.5, `--log2-sizes` 19 21, `--ncv` 8 20 40 (§5: 8 20), `--jl` 6:2 8:3 12:4, `--rounds` 5 |
-| `poc/jax_lanczos.py` | §5's solver, `lanczos_ground(matvec, x0, args, m, keep, max_matvecs, rtol)`; a module, no CLI | — |
+| `poc/jax_lanczos.py` | §5's solver, `lanczos_ground(matvec, x0, args, m, keep, max_matvecs, rtol, verify)`; a module, no CLI | — |
+| `poc/lanczos_f32.py` | §5.2: float32 honesty of the Lanczos and `ground_locg` | `--num-qubits` 60, `--patterns` type1 type2, `--delta` 0.5, `--log2-sizes` 16 19, `--starts` 4, `--jl` 6:2 8:3 12:4, `--rtol-eps` 4 1 0.5 |
 | `poc/sparse/gpu_bcsr.py` | §3's stage split (run on CPU; written for the GPU `"bcsr"`/`"pairs"` question) | `--num-qubits`, `--patterns`, `--delta`, `--log2-sizes`, `--repeats`, `--rounds`, `--oracle-log2`, `--device` |
 
 Fulqrum is not a dependency. It is built into its own interpreter, which `fulqrum_compare.py` runs as a

@@ -2210,9 +2210,9 @@ conditioned B matrices". Not applicable at `B = I`.
 
 M5 Max, n=60 `xxz` to `2^21`: Fulqrum's CSR mode with ARPACK beats `sqd` `"bcsr"` 1.24–2.23× at comparable
 memory, but loses per thread; on one shared `"bcsr"` operator ARPACK needs 61–89 matvecs against 238–565 and
-wins 1.61–1.75× on `type2` at near-matched memory (`ncv=8`). A jitted thick-restart Lanczos wins 1.60–2.78× on both
-fixtures at 14 vectors against 9, float64 and unsharded; `"onthefly"` trails Fulqrum's matrix-free mode 12–123×.
-`poc/fulqrum.md` §2, §4–§6
+wins 1.61–1.75× on `type2` at near-matched memory (`ncv=8`). A jitted thick-restart Lanczos wins 1.65–2.80× on both
+fixtures at the same 9 vectors; its Ritz estimate overclaims in float32 (to 6.5×) until a recomputed residual decides
+and a failed check restarts fresh. `"onthefly"` trails Fulqrum's matrix-free mode 12–123×. `poc/fulqrum.md` §2, §4–§6
 
 ## Multi-node and multi-process runs
 

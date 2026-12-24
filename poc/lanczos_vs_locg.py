@@ -7,20 +7,21 @@ against ``sqd``'s ~424. This isolates that from every kernel difference: every a
 
 Arms: ``locg`` (``ground_locg`` as ``sqd`` runs it: ``batch_matvec``, ``rtol`` 4 eps) with the default
 ``prefilter=(32, 2)`` and without it, and ``eigsh(k=1, which="SA", tol=0)`` at each ``--ncv``
-(``ncv=8`` is LOBPCG's 7-vector working set, 20 SciPy's default and what Fulqrum ran). Reported:
+(``ncv=8`` is LOBPCG's 7-vector working set, 20 SciPy's default and what Fulqrum ran), and
+``poc/jax_lanczos.py`` on the device at each ``--jl m:keep``, its default ``verify``. Reported:
 
 * ``matvecs``: applications counted in one extra run per arm, a batched pair as two.
 * ``resid``: ``||Av - theta v|| / ||v||``, recomputed from the returned pair.
 * ``min`` / ``med``: wall time over ``--rounds`` interleaved warm rounds, the arms alternating.
 * ``vectors``: the ``O(N)`` buffers each holds -- XLA's ``memory_analysis`` of the jitted solve for
-  ``locg`` (temp plus arguments less the operator, per vector's bytes), ARPACK's ``ncv + 4`` from its documented
+  ``locg`` and ``jl`` (temp plus arguments less the operator, per vector's bytes), ARPACK's ``ncv + 4`` from its documented
   workspace (``v``, three work vectors, ``resid``). The second is a formula, not a measurement.
 
 ARPACK runs on the host: each matvec moves the vector to and from the JAX device, which on CPU is a
 copy each way, and its own vector work uses the host BLAS. Off a CPU that transfer is not free.
 
 Run: uv run python poc/lanczos_vs_locg.py [--patterns type1 type2] [--log2-sizes 19 21]
-     [--ncv 8 20 40] [--rounds 5]
+     [--ncv 8 20 40] [--jl 6:2 8:3 12:4] [--rounds 5]
 """
 
 import argparse
