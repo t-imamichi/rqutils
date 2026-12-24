@@ -5,6 +5,7 @@ name ``_solve`` reads when it traces, to an adapter with ``ground_locg``'s signa
 traced, so everything else is ``sqd`` as shipped: argument validation, the ``"indices"`` / ``"tables"``
 / ``"onthefly"`` kernels through ``run_sqd`` or the sparse build through ``_run_sparse``, the seed vector
 (``vinit_from_min_diag``), the residual check recomputed after the solve, and ``EigenpairCheckError``.
+
 The adapter ignores ``prefilter`` (Lanczos needs none) and ``atol`` (``sqd``'s default is 0), and maps
 ``maxiter`` to ``3 * maxiter`` matvecs, ``ground_locg``'s budget. It counts its own traces, and a child
 reports them, so a patch that did not take shows as ``traces=0`` rather than as a speedup.
@@ -118,7 +119,8 @@ for pattern in options.patterns:
             ]
             proc = subprocess.run(argv, capture_output=True, text=True, check=False)
             if proc.returncode:
-                print(f"  {arm:8s} FAILED: {proc.stderr.strip().splitlines()[-1]}", flush=True)
+                lines = proc.stderr.strip().splitlines()  # empty when the child was killed
+                print(f"  {arm:8s} FAILED: {lines[-1] if lines else proc.returncode}", flush=True)
                 continue
             got = json.loads(proc.stdout.strip().splitlines()[-1])
             med = statistics.median(got["times"])

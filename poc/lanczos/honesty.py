@@ -3,9 +3,10 @@
 ``ground_locg`` tests a residual recomputed from a fresh ``Ax`` every iteration; the Lanczos tests
 ``|beta y_{m-1}|``, read from its recurrence -- the shape that, for reused ``Ax``, reported a residual 59x
 below the true one in float32 (``NOTES.md``, "Reusing ``Ax``"), as do ``locg_reuse.py``'s carried
-images (``r1``/``r2``: one or two fresh images per iteration, ``+v`` verified). Every arm solves ``sqd``'s
-``"bcsr"`` operator (``common.py``) with data and vector cast to complex64, from
-``--starts`` start vectors (the uniform one, then random ones). Reported, per arm and case:
+images (``r1``/``r2``: one or two fresh images per iteration, ``+v`` verified).
+
+Every arm solves ``sqd``'s ``"bcsr"`` operator (``common.py``) with data and vector cast to complex64,
+from ``--starts`` start vectors (the uniform one, then random ones). Reported, per arm and case:
 
 * ``conv``: the solver's flag; ``mv``: matvecs (``ground_locg``'s from its iteration count, with the
   seed steps and the prefilter's 64).
@@ -92,7 +93,7 @@ for pattern in options.patterns:
                 print(
                     f"  start {k}  rtol {mult:3.1f}eps  {name:8s} conv={converged!s:5s} mv={count:5d}  est={est:.1e}"
                     f"  r32={r32:.1e}  r64={r64:.1e}  tol={tol:.1e}  honesty={r32 / tol:5.2f}"
-                    f"  r32/est={r32 / est:6.1f}  dE={abs(theta - ref) / abs(ref):.1e}",
+                    f"  r32/est={r32 / est if est else float('inf'):6.1f}  dE={abs(theta - ref) / abs(ref):.1e}",
                     flush=True,
                 )
 print("\nworst honesty (r32 / tol) of a converged=True result:")

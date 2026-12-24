@@ -111,9 +111,12 @@ def locg_reuse(
     rtol = 4 * np.finfo(x0.real.dtype).eps if rtol is None else rtol
     x0 = gl.normalize(x0)
     count = 0
-    if prefilter is not None:
-        x0 = gl._chebyshev_prefilter(matvec, args, x0, *prefilter, hi)
-        count = prefilter[0] * prefilter[1]
+    degree, cycles = prefilter or (0, 0)
+    if degree > 1 and cycles > 0:  # ground_locg's gate
+        if hi is None:
+            raise ValueError("prefilter needs hi, a true upper bound on lambda_max")
+        x0 = gl._chebyshev_prefilter(matvec, args, x0, degree, cycles, hi)
+        count = degree * cycles
     ctx = gl._LocgContext(
         matvec, args, atol=0.0, rtol=rtol, batch_matvec=True, debug=False, log_level=logging.WARNING
     )

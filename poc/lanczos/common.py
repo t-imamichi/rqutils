@@ -82,7 +82,8 @@ def locg(x0, args, hi, rtol=None, prefilter=(32, 2)):
         apply, x0, args, maxiter=2000, rtol=rtol, prefilter=prefilter, prefilter_hi=hi,
         batch_matvec=True,
     )  # fmt: skip
-    matvecs = 3 * iters + 3 + (0 if prefilter is None else prefilter[0] * prefilter[1])
+    degree, cycles = prefilter or (0, 0)
+    matvecs = 3 * iters + 3 + (degree * cycles if degree > 1 and cycles > 0 else 0)  # its gate
     return eigval, eigvec, matvecs, converged, jnp.nan
 
 
