@@ -9,8 +9,13 @@ first.
 On a GPU the question is whether `jax.experimental.sparse.BCSR` reaches cuSPARSE or silently falls back.
 `poc/sparse/gpu_bcsr.py` is written for this and smoke-tested off a GPU only.
 
-- [ ] Run `uv run python poc/sparse/gpu_bcsr.py --device 0`. Its defaults are `type1`–`type4` at
-  `2^17 2^19 2^21`, 3 repeats and 30 matvec rounds.
+`BCSR` lowers to cuSPARSE only with `jax_bcoo_cusparse_lowering` set (default `False`) and int32 indices
+(`poc/sparse/cpu-kernels.md`, Open 5). The script does not set the flag, so a plain run measures the
+generic fallback.
+
+- [ ] Run `uv run python poc/sparse/gpu_bcsr.py --device 0` twice: once as is, and once with
+  `JAX_BCOO_CUSPARSE_LOWERING=1` in the environment (the children inherit it). Its defaults are
+  `type1`–`type4` at `2^17 2^19 2^21`, 3 repeats and 30 matvec rounds.
 - [ ] Check the `kernel` line first. An empty custom-call list for `bcsr` is the fallback, and its
   timings then measure the wrong kernel. The CPU call is skipped the same way when `data`'s dtype
   differs from the vector's.
@@ -18,12 +23,30 @@ On a GPU the question is whether `jax.experimental.sparse.BCSR` reaches cuSPARSE
   - the solve's build, solve and check stages;
   - `peak` device memory;
   - the one-vector and `(2, N)` matvecs, by paired win count.
+- [ ] Add `"pairs"`' entries as a `jax.experimental.sparse.BCOO` arm under the same flag. That is cuSPARSE's
+  coordinate-format SpMV in place of `_scan_add`'s scatter. The expected gain is small, since that SpMV uses atomics
+  much as the scatter does, and it is redundant if `BCSR` wins. `cpu-kernels.md` rules `BCOO` out on a
+  CPU only, where it has no kernel.
 - [ ] If `bcsr` wins on the GPU too, decide whether it should replace `INDICES` as `sqd`'s default for
   spinchain-sized runs. That default is kept for generality (`poc/sparse/gpu.md`).
 - [ ] Write `poc/sparse/gpu-bcsr.md` following `poc/sparse/pairs.md`, and add a `NOTES.md` verdict.
-- [ ] While on the GPU, run `poc/lanczos/end_to_end.py` too (item 2, gate 3).
+- [ ] While on the GPU, run `poc/lanczos/end_to_end.py` too (item 3, gate 3).
 
-## 2. Lanczos integration
+## 2. `jnp.searchsorted(method=...)` in `get_xsource`
+
+`get_xsource` calls `jnp.searchsorted` with the default `method="scan"` (`rqutils/sqd/_states.py:294`).
+jax also offers `"scan_unrolled"`, `"sort"` and `"compare_all"`, and `"sort"` is usually faster on a GPU
+for many queries. The search is 66–97% of an `"onthefly"` solve, so this could narrow `"onthefly"`'s
+12–123× gap to Fulqrum's matrix-free mode (`poc/fulqrum.md` §6). For the stored kernels the search is
+4.5–8.4% of a solve, capping the gain at 1.09×. Only the `uint64`-key path (`B ≤ 8` bytes) uses
+`searchsorted`; the wider path is an explicit binary search.
+
+- [ ] A/B the four methods through whole `"onthefly"` solves, warm and interleaved, on a CPU and a GPU,
+  at sizes that span the crossover. Assert the arms' lowered text differs (`CLAUDE.md`, Measuring).
+- [ ] If one wins, pin the method per platform with `platform_dependent`, as `_scan_add` does, and record
+  the result in a `poc/*.md` write-up with a `NOTES.md` verdict.
+
+## 3. Lanczos integration
 
 A jitted thick-restart Lanczos makes whole `sqd()` calls 1.43–5.29× faster on every kernel, at
 `ground_locg`'s 9 vectors, and is honest in float32 once it verifies (`poc/lanczos/lanczos.md`). That is
@@ -61,7 +84,7 @@ measured on a CPU, on one Hamiltonian family, to `2^21`.
 - [ ] Decide on degeneracy separately. Spinchain's request D2 (the degenerate ground eigenspace) needs a
   block Lanczos, which is unmeasured.
 
-## 3. Port important `dev` changes to upstream `main`
+## 4. Port important `dev` changes to upstream `main`
 
 `main` and `dev` share only `dc63162`. `origin/main` (`9b1450b`) still has a single `rqutils/sqd.py`, its
 `ground_locg` with `tol=` and `orth=`, and `from_paulisum(force_real=)`. So each port is built against
@@ -96,7 +119,7 @@ checked against `origin/main`'s source.
 
 - [ ] `Matvec` kernels, including `"pairs"`/`"bcsr"` (sparse, 1.3–5.0× on a CPU) and the real-group float64
   diagonal cache.
-- [ ] The Chebyshev prefilter (1.49× median end to end), or the Lanczos instead, if item 2 lands first.
+- [ ] The Chebyshev prefilter (1.49× median end to end), or the Lanczos instead, if item 3 lands first.
 - [ ] `batch_matvec`, which cuts the sharded all-gathers 3 → 2.
 
 **Process:**
