@@ -2206,6 +2206,13 @@ One deviation shows even a careful implementation carves out unproven exceptions
 matrix without the orthogonality justification, commenting that it "seems to be OK even with very badly
 conditioned B matrices". Not applicable at `B = I`.
 
+### Fulqrum against `sqd`: Lanczos needs 3.9–8.0× fewer matvecs, and that is most of Fulqrum's lead (2026-12-24)
+
+M5 Max, n=60 `xxz` to `2^21`: Fulqrum's CSR mode with ARPACK beats `sqd` `"bcsr"` 1.24–2.23× at comparable
+memory, but loses per thread; on one shared `"bcsr"` operator ARPACK needs 61–89 matvecs against 238–565 and
+wins 1.61–1.75× on `type2` at near-matched memory (`ncv=8`), 0.73–1.02× on cheap-matvec `type1`. A JAX
+Lanczos is unmeasured. `poc/fulqrum.md` §2, §4
+
 ## Multi-node and multi-process runs
 
 ### Multi-node, one GPU per node: five harness failures before the library's own surfaced (2026-09-04)
