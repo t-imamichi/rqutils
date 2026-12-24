@@ -1,10 +1,11 @@
-"""Float32 honesty of ``poc/jax_lanczos.py``'s Ritz estimate, against ``ground_locg``: does ``converged`` hold?
+"""Float32 honesty of ``poc/jax_lanczos.py`` and ``poc/locg_reuse.py``: does ``converged`` hold?
 
 ``ground_locg`` tests a residual recomputed from a fresh ``Ax`` every iteration; the Lanczos tests
 ``|beta y_{m-1}|``, read from its recurrence -- the shape that, for reused ``Ax``, reported a residual 59x
-below the true one in float32 (``NOTES.md``, "Reusing ``Ax``"). Every arm solves ``sqd``'s ``"bcsr"``
-operator (``poc/lanczos_vs_locg.py``'s) with data and vector cast to complex64, from ``--starts`` start
-vectors (the uniform one, then random ones). Reported, per arm and case:
+below the true one in float32 (``NOTES.md``, "Reusing ``Ax``"), as do ``poc/locg_reuse.py``'s carried
+images (``r1``/``r2``: one or two fresh images per iteration, ``+v`` verified). Every arm solves ``sqd``'s
+``"bcsr"`` operator (``poc/lanczos_vs_locg.py``'s) with data and vector cast to complex64, from
+``--starts`` start vectors (the uniform one, then random ones). Reported, per arm and case:
 
 * ``conv``: the solver's flag; ``mv``: matvecs (``ground_locg``'s from its iteration count, with the
   seed steps and the prefilter's 64).
@@ -35,6 +36,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # poc/, for its fixtures
 from eigenpair_check_scale import hamming_shells, patterns, xxz
 from jax_lanczos import lanczos_ground
+from locg_reuse import locg_reuse
 
 import rqutils.sqd._sparse as sm
 from rqutils.ground_locg import ground_locg
@@ -109,6 +111,17 @@ def lanczos(m, keep, verify):
     return run
 
 
+def reuse(fresh, verify):
+    def run(x0, args, hi, rtol):
+        solve = jax.jit(
+            lambda x0, args: locg_reuse(apply, x0, args, hi, fresh=fresh, verify=verify, rtol=rtol)
+        )
+        theta, x, _, converged, count = solve(x0, args)
+        return float(theta), x, bool(converged), int(count), float("nan")
+
+    return run
+
+
 def residual(args, theta, x):
     """``(||Ax - theta x|| / ||x||, ||Ax|| / ||x||)`` in ``x``'s and ``args``' precision."""
     ax = apply(x, *args)
@@ -116,11 +129,15 @@ def residual(args, theta, x):
     return float(jnp.linalg.norm(ax - theta * x) / norm), float(jnp.linalg.norm(ax) / norm)
 
 
-arms = {"locg+pf": locg} | {
-    f"jl{s}{tag}": lanczos(*map(int, s.split(":")), verify)
-    for s in options.jl
-    for tag, verify in (("", False), ("+v", True))
-}
+arms = (
+    {"locg+pf": locg}
+    | {f"r{f}{t}": reuse(f, v) for f in (1, 2) for t, v in (("", False), ("+v", True))}
+    | {
+        f"jl{s}{tag}": lanczos(*map(int, s.split(":")), verify)
+        for s in options.jl
+        for tag, verify in (("", False), ("+v", True))
+    }
+)
 print(f"jax {jax.__version__}, n={n}, delta={options.delta}, f32 eps={EPS:.2e}, {jax.devices()[0]}")
 worst = {(name, r): 0.0 for name in arms for r in options.rtol_eps}
 for pattern in options.patterns:

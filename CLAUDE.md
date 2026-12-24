@@ -701,8 +701,9 @@ Downstream-visible breaks and hard limits. `CHANGELOG.md` carries each of these 
   `TRUE‖r‖/reported‖r‖` = 6.5–13.6× against baseline's 0.95**, and arithmetic accuracy is *uncorrelated*
   with it. Judge any future arm by that ratio, not by spurious-convergence counts, which reward an
   inflated-but-wrong residual. The only clean arms cost their speedup back (~1.10×), matching the +22.1%
-  "delayed convergence" the residual-replacement literature reports. Don't reopen without reading the
-  entry; if you do, the untested shape is *total* replacement.
+  "delayed convergence" the residual-replacement literature reports. Total replacement on a verified
+  decision is measured too: honest, 1.09–1.22× at +1 vector, and dominated by a verified Lanczos
+  (`poc/fulqrum.md` §5.4). Don't reopen without reading the entry.
 - **Compensated summation anywhere in `ground_locg`.** `jnp.sum` is already tree-reduced (~1.5e-16
   relative, flat in `N`), a blocked-Kahan `compute_sas` leaves the residual floor bit-identical, and
   compensation **breaks sharding** — sequential accumulation over blocks reshapes a partitioned axis and

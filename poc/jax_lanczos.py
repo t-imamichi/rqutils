@@ -28,7 +28,7 @@ import jax.numpy as jnp
 import numpy as np
 
 
-def _extend(matvec, args, basis, proj, start, m):
+def _extend(matvec, args, basis, proj, start, m, coeffs=None):
     """Steps ``start..m-1``: each one matvec, two Gram-Schmidt passes, a column and row of ``proj``."""
     rows = jnp.arange(basis.shape[0])
 
@@ -39,7 +39,7 @@ def _extend(matvec, args, basis, proj, start, m):
 
         def project(w):
             # conj(V @ conj(w)), not conj(V) @ w: the latter materializes a conjugated copy of the basis.
-            return jnp.where(live, jnp.conj(basis @ w.conj()), 0.0)
+            return jnp.where(live, jnp.conj(jnp.matmul(basis, w.conj(), out_sharding=coeffs)), 0.0)
 
         h = project(w)
         w = w - h @ basis
@@ -79,7 +79,13 @@ def lanczos_ground(matvec, x0, args=(), m=8, keep=3, max_matvecs=4000, rtol=None
         raise ValueError(f"need 1 <= keep < m, got keep={keep}, m={m}")
     real = x0.real.dtype
     rtol = 4 * np.finfo(real).eps if rtol is None else rtol
-    basis = jnp.zeros((m + 1, x0.shape[-1]), x0.dtype).at[0].set(x0 / jnp.linalg.norm(x0))
+    # The basis rows partition like x0 on a mesh; a bare zeros() is replicated and the update raises.
+    sharding = coeffs = None
+    if not jax.sharding.get_abstract_mesh().empty:
+        sharding = jax.sharding.PartitionSpec(None, *jax.typeof(x0).sharding.spec)
+        coeffs = jax.sharding.PartitionSpec()  # the m + 1 projections: one all-reduce, replicated
+    basis = jnp.zeros((m + 1, x0.shape[-1]), x0.dtype, out_sharding=sharding)
+    basis = basis.at[0].set(x0 / jnp.linalg.norm(x0))
     proj = jnp.zeros((m + 1, m + 1), x0.dtype)
 
     def done(theta, resid, ax_norm):
@@ -104,7 +110,7 @@ def lanczos_ground(matvec, x0, args=(), m=8, keep=3, max_matvecs=4000, rtol=None
         # A failed verification restarts from the Ritz vector alone, dropping the recurrence's history.
         basis = basis.at[0].multiply(jnp.where(fresh, 1.0 / jnp.linalg.norm(basis[0]), 1.0))
         start = jnp.where((count == 0) | fresh, 0, keep)
-        basis, proj = _extend(matvec, args, basis, proj, start, m)
+        basis, proj = _extend(matvec, args, basis, proj, start, m, coeffs)
         basis, proj, theta, estimate = _restart(basis, proj, m, keep)
         resid, ax_norm, extra = estimate, jnp.sqrt(theta**2 + estimate**2), 0
         if verify:  # the estimate only nominates; a recomputed residual decides

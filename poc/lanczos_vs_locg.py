@@ -8,20 +8,23 @@ against ``sqd``'s ~424. This isolates that from every kernel difference: every a
 Arms: ``locg`` (``ground_locg`` as ``sqd`` runs it: ``batch_matvec``, ``rtol`` 4 eps) with the default
 ``prefilter=(32, 2)`` and without it, and ``eigsh(k=1, which="SA", tol=0)`` at each ``--ncv``
 (``ncv=8`` is LOBPCG's 7-vector working set, 20 SciPy's default and what Fulqrum ran), and
-``poc/jax_lanczos.py`` on the device at each ``--jl m:keep``, its default ``verify``. Reported:
+``poc/jax_lanczos.py`` on the device at each ``--jl m:keep``, its default ``verify``, and
+``poc/locg_reuse.py`` at each ``--reuse`` (``r1``: one fresh image per iteration, verified;
+``-nopf`` without the prefilter). Reported:
 
 * ``matvecs``: applications counted in one extra run per arm, a batched pair as two.
 * ``resid``: ``||Av - theta v|| / ||v||``, recomputed from the returned pair.
 * ``min`` / ``med``: wall time over ``--rounds`` interleaved warm rounds, the arms alternating.
 * ``vectors``: the ``O(N)`` buffers each holds -- XLA's ``memory_analysis`` of the jitted solve for
-  ``locg`` and ``jl`` (temp plus arguments less the operator, per vector's bytes), ARPACK's ``ncv + 4`` from its documented
+  ``locg``, ``jl`` and ``r`` (temp plus arguments less the operator, per vector's bytes), ARPACK's ``ncv + 4`` from its documented
   workspace (``v``, three work vectors, ``resid``). The second is a formula, not a measurement.
 
 ARPACK runs on the host: each matvec moves the vector to and from the JAX device, which on CPU is a
 copy each way, and its own vector work uses the host BLAS. Off a CPU that transfer is not free.
 
 Run: uv run python poc/lanczos_vs_locg.py [--patterns type1 type2] [--log2-sizes 19 21]
-     [--ncv 8 20 40] [--jl 6:2 8:3 12:4] [--rounds 5]
+     [--ncv 8 20 40] [--jl 6:2 8:3 12:4]
+     [--reuse 1 2 1-nopf] [--rounds 5]
 """
 
 import argparse
@@ -41,6 +44,7 @@ from scipy.sparse.linalg import LinearOperator, eigsh
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # poc/, for its fixtures
 from eigenpair_check_scale import hamming_shells, patterns, xxz
 from jax_lanczos import lanczos_ground
+from locg_reuse import locg_reuse
 
 import rqutils.sqd._sparse as sm
 from rqutils.ground_locg import ground_locg
@@ -56,6 +60,9 @@ parser.add_argument("--log2-sizes", type=int, nargs="+", default=[19, 21])
 parser.add_argument("--ncv", type=int, nargs="+", default=[8, 20, 40])
 parser.add_argument(
     "--jl", nargs="+", default=["6:2", "8:3", "12:4"], help="m:keep per JAX Lanczos arm"
+)
+parser.add_argument(
+    "--reuse", nargs="+", default=["1", "2", "1-nopf"], help="poc/locg_reuse.py arms: fresh[-nopf]"
 )
 parser.add_argument("--rounds", type=int, default=5)
 options = parser.parse_args()
@@ -161,6 +168,25 @@ def jl_arm(apply, args, m, keep):
     return call, matvecs, held - sum(a.nbytes for a in args)
 
 
+def reuse_arm(apply, args, hi, fresh, prefilter):
+    """``(call, matvecs, held bytes)``: ``poc/locg_reuse.py``, verified, ``fresh`` images per iteration."""
+    solve = jax.jit(
+        lambda x0, args: locg_reuse(apply, x0, args, hi, fresh=fresh, prefilter=prefilter)
+    )
+
+    def call(x0):
+        theta, x, _, converged, _ = jax.block_until_ready(solve(x0, args))
+        assert bool(converged)
+        return float(theta), np.asarray(x)
+
+    def matvecs(x0):
+        return int(solve(x0, args)[4])
+
+    stats = solve.lower(x0_of(args), args).compile().memory_analysis()
+    held = stats.temp_size_in_bytes + stats.argument_size_in_bytes  # ty: ignore[missing-union-attribute]
+    return call, matvecs, held - sum(a.nbytes for a in args)
+
+
 def residual(apply, args, eigval, eigvec):
     av = np.asarray(jax.jit(apply)(jnp.asarray(eigvec), *args))
     return float(np.linalg.norm(av - eigval * eigvec) / np.linalg.norm(eigvec))
@@ -181,6 +207,10 @@ for pattern in options.patterns:
             m, keep = map(int, spec.split(":"))
             call, matvecs, b = jl_arm(apply, args, m, keep)
             arms[f"jl{m}:{keep}"], held[f"jl{m}:{keep}"] = (call, matvecs), b / vec_bytes
+        for spec in options.reuse:
+            fresh, _, nopf = spec.partition("-")
+            call, matvecs, b = reuse_arm(apply, args, hi, int(fresh), None if nopf else (32, 2))
+            arms[f"r{spec}"], held[f"r{spec}"] = (call, matvecs), b / vec_bytes
         for ncv in options.ncv:
             arms[f"eigsh{ncv}"], held[f"eigsh{ncv}"] = arpack_arm(apply, args, ncv), ncv + 4
         results = {name: call(x0) for name, (call, _) in arms.items()}  # warm-up: compiles
