@@ -1,4 +1,4 @@
-"""``sqd`` end to end with ``poc/jax_lanczos.py`` in place of ``ground_locg``, against ``sqd`` as shipped.
+"""``sqd`` end to end with ``solver.py`` in place of ``ground_locg``, against ``sqd`` as shipped.
 
 Each solve runs in its own subprocess. A Lanczos child rebinds ``rqutils.sqd._solve.ground_locg``, the
 name ``_solve`` reads when it traces, to an adapter with ``ground_locg``'s signature before anything is
@@ -9,11 +9,11 @@ The adapter ignores ``prefilter`` (Lanczos needs none) and ``atol`` (``sqd``'s d
 ``maxiter`` to ``3 * maxiter`` matvecs, ``ground_locg``'s budget. It counts its own traces, and a child
 reports them, so a patch that did not take shows as ``traces=0`` rather than as a speedup.
 
-Fixture as ``poc/lanczos_vs_locg.py``: n=60 open XXZ on Hamming shells. ``total`` is the whole ``sqd()``
+Fixture as ``common.py``'s: n=60 open XXZ on Hamming shells. ``total`` is the whole ``sqd()``
 call, build and check included, median and min of ``--repeats`` warm calls after one compiling call;
 ``resid`` / ``thresh`` are ``sqd``'s own check line.
 
-Run: uv run python poc/sqd_lanczos.py [--patterns type1 type2] [--kernels bcsr pairs indices]
+Run: uv run python poc/lanczos/end_to_end.py [--patterns type1 type2] [--kernels bcsr pairs indices]
      [--log2-sizes 19 21] [--onthefly-log2 12 14] [--arms locg jl6:2] [--repeats 3]
 """
 
@@ -46,7 +46,7 @@ def child(arm, kernel, pattern, log2):
     jax.config.update("jax_enable_x64", True)
     import numpy as np
 
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # poc/
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # poc/
     from eigenpair_check_scale import CheckLine, hamming_shells, patterns, xxz
 
     import rqutils.sqd._solve as solve_module
@@ -55,7 +55,7 @@ def child(arm, kernel, pattern, log2):
 
     traces = []
     if arm.startswith("jl"):
-        from jax_lanczos import lanczos_ground
+        from solver import lanczos_ground
 
         m, keep = map(int, arm[2:].split(":"))
 

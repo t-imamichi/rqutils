@@ -2,7 +2,7 @@ r"""``ground_locg`` with carried images and a verified decision: the reopened ``
 
 ``NOTES.md``, "Reusing ``Ax``", closed cutting ``body()``'s three matvecs because the residual formed from
 carried images overclaims (59x in float32), and named one shape unmeasured: *full* replacement on a rare
-trigger. ``poc/jax_lanczos.py`` met the same defect and was fixed by exactly that shape -- the carried
+trigger. ``solver.py`` met the same defect and was fixed by exactly that shape -- the carried
 residual only nominates, a fresh matvec decides, and a failed check rebuilds every image -- so this is
 that fix applied to ``ground_locg``. ``fresh`` is how many images each iteration computes:
 

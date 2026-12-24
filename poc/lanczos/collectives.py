@@ -1,4 +1,4 @@
-"""Collectives per matvec on a 4-device mesh: ``poc/jax_lanczos.py`` against ``ground_locg`` and ``poc/locg_reuse.py``.
+"""Collectives per matvec on a 4-device mesh: ``solver.py`` against ``ground_locg`` and ``locg_reuse.py``.
 
 Counts, not timings: CPU virtual devices (``--xla_force_host_platform_device_count``) compile the real
 partitioned program but cannot time an interconnect. The operator is ``test/sharded/allreduce_count.py``'s
@@ -8,13 +8,12 @@ gather does; everything else counted is the solver's. Each compiled ``while`` bo
 other collective; the Lanczos has two bodies, the step (one matvec) and the restart around it. Each arm's eigenvalue is checked against a run on one
 device without a mesh.
 
-Run: uv run python poc/lanczos_collectives.py [--n 4096]
+Run: uv run python poc/lanczos/collectives.py [--n 4096]
 """
 
 import argparse
 import os
 import re
-import sys
 
 os.environ["XLA_FLAGS"] = (
     os.environ.get("XLA_FLAGS", "") + " --xla_force_host_platform_device_count=4"
@@ -26,10 +25,8 @@ jax.config.update("jax_enable_x64", True)
 
 import jax.numpy as jnp
 from jax.sharding import AxisType, NamedSharding, PartitionSpec
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # poc/
-from jax_lanczos import lanczos_ground
 from locg_reuse import locg_reuse
+from solver import lanczos_ground
 
 from rqutils.ground_locg import ground_locg
 

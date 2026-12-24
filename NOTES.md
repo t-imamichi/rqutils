@@ -2104,7 +2104,7 @@ triggered: the carried residual nominates, a fresh `A x` decides, a failure rebu
 One fresh image per iteration (`A p`) halves the matvecs, runs ≤ 2.4% more iterations, keeps float32
 honesty ≤ 1.02 (4.9× unverified) and costs +1 vector, for 1.09–1.22× on n=60 `xxz` to `2^21`. A verified
 Lanczos at the same 9 vectors is 1.67–2.99×, so the residual cost is `body()`'s vector work, not its
-matvecs. `poc/fulqrum.md` §5.4
+matvecs. `poc/lanczos/lanczos.md` §6
 
 **The canary was decided by luck, and is now a 20-seed sweep.**
 `TestRtolNoneIsDtypeDerived::test_a_float64_literal_rtol_cannot_converge_in_float32` asserts a
@@ -2216,11 +2216,14 @@ conditioned B matrices". Not applicable at `B = I`.
 ### Fulqrum against `sqd`: Lanczos needs 3.9–8.0× fewer matvecs, and that is most of Fulqrum's lead (2026-12-24)
 
 M5 Max, n=60 `xxz` to `2^21`: Fulqrum's CSR mode with ARPACK beats `sqd` `"bcsr"` 1.24–2.23× at comparable
-memory, but loses per thread; on one shared `"bcsr"` operator ARPACK needs 61–89 matvecs against 238–565 and
-wins 1.61–1.75× on `type2` at near-matched memory (`ncv=8`). A jitted thick-restart Lanczos makes whole `sqd()` calls 1.43–5.29× faster on every kernel and wins 1.65–2.80× on both
-fixtures at the same 9 vectors and 3.7–6.6× fewer all-reduces per solve; its Ritz estimate overclaims in float32 (to
-6.5×) until a recomputed residual decides and a failed check restarts fresh. `"onthefly"` trails Fulqrum's matrix-free
-mode 12–123×. `poc/fulqrum.md` §2, §4–§6
+memory but loses per thread, and on one shared operator ARPACK needs 61–89 matvecs against `ground_locg`'s
+238–565. `"onthefly"` trails Fulqrum's matrix-free mode 12–123×. `poc/fulqrum.md` §2, §4, §6
+
+### A JAX Lanczos in place of `ground_locg`: 1.43–5.29× through `sqd` at the same 9 vectors (2026-12-24)
+
+A jitted thick-restart Lanczos makes whole `sqd()` calls 1.43–5.29× faster on every kernel, passing `sqd`'s
+check, with 3.7–6.6× fewer all-reduces per solve; its Ritz estimate overclaims in float32 (to 6.5×) until a
+recomputed residual decides and a failed check restarts fresh. CPU and one Hamiltonian family only. `poc/lanczos/lanczos.md` §2, §4, §5, §7
 
 ## Multi-node and multi-process runs
 

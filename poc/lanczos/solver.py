@@ -1,4 +1,4 @@
-r"""Thick-restart Lanczos for the lowest eigenpair, in JAX: a Krylov--Schur prototype for ``poc/fulqrum.md``.
+r"""Thick-restart Lanczos for the lowest eigenpair, in JAX: a Krylov--Schur prototype for ``lanczos.md``.
 
 One matvec per step, against ``ground_locg``'s three per iteration. The basis is one ``(m + 1, N)``
 array: rows ``0..m-1`` span the Krylov space and row ``m`` holds the next direction ``f``; rows past the
@@ -16,9 +16,10 @@ and the expansion resumes at row ``keep``. Convergence is ``ground_locg``'s test
 :math:`\|r\| < \mathrm{rtol}\cdot(|\theta| + \|Ax\|)`. The Ritz estimate :math:`|\beta\, y_{m-1,0}|` only
 nominates: with ``verify`` (the default) one matvec recomputes :math:`r` and decides, and a failed check
 restarts from the Ritz vector alone. The estimate alone overclaims 2--4x near the float32 floor, and
-without the restart the verified solve stalls above it (``poc/fulqrum.md`` §5).
+without the restart the verified solve stalls above it (``lanczos.md`` §4).
 
-Not in the library: no mesh, no batch, no zero-``\beta`` restart beyond a guard.
+Under a mesh the basis is partitioned along ``x0``'s axis and the projection coefficients replicated
+(``lanczos.md`` §5). Not in the library: no batch, no zero-``\beta`` restart beyond a guard.
 """
 
 import functools

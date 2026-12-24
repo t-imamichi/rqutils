@@ -706,7 +706,7 @@ Downstream-visible breaks and hard limits. `CHANGELOG.md` carries each of these 
   inflated-but-wrong residual. The only clean arms cost their speedup back (~1.10×), matching the +22.1%
   "delayed convergence" the residual-replacement literature reports. Total replacement on a verified
   decision is measured too: honest, 1.09–1.22× at +1 vector, and dominated by a verified Lanczos
-  (`poc/fulqrum.md` §5.4). Don't reopen without reading the entry.
+  (`poc/lanczos/lanczos.md` §6). Don't reopen without reading the entry.
 - **Compensated summation anywhere in `ground_locg`.** `jnp.sum` is already tree-reduced (~1.5e-16
   relative, flat in `N`), a blocked-Kahan `compute_sas` leaves the residual floor bit-identical, and
   compensation **breaks sharding** — sequential accumulation over blocks reshapes a partitioned axis and
