@@ -2,7 +2,7 @@
 
 Fulqrum (arXiv:2603.18731, `qiskit-fulqrum` 0.5.0 from PyPI) against `sqd` on branch `fulqrum`, one
 Apple M5 Max (6 performance + 12 efficiency cores, 64 GiB), jax 0.12.1, 2026-12-24. Every number below
-comes from `poc/fulqrum_compare.py`, `poc/lanczos_vs_locg.py` or `poc/sparse/gpu_bcsr.py` (§9); the
+comes from `poc/fulqrum_compare.py`, `poc/lanczos_vs_locg.py` (with `poc/jax_lanczos.py`) or `poc/sparse/gpu_bcsr.py` (§11); the
 paper's own figures are quoted, not reproduced. Fixture throughout: n=60 open XXZ (`xxz`, δ = 0.5) on
 Hamming-shell subspaces, `type1` (1.9 stored entries per row) and `type2` (11.0).
 
@@ -48,7 +48,7 @@ the Hamming shells itself while Fulqrum's read them from a file. Both now load t
 On one thread `sqd` is 1.16× / 1.05× faster. Threads speed Fulqrum's build 3.2–4.6× but its CSR solve
 only 1.18–1.53×, since ARPACK's vector work is host BLAS; its matrix-free mode is 9.0–12.2× slower on
 one thread than on all cores. So the all-core gap has two parts: OpenMP (mostly the build) and the solver's matvec
-count (§3, §4).
+count (§3–§5).
 
 ## 3. Where `sqd`'s time goes
 
@@ -96,23 +96,71 @@ workspace, `ncv + 4` — a formula, not a measurement.
 - **The prefilter recovers only part of the gap**: 32–83 matvecs saved net of the 64 it spends,
   1.14–1.49× in time. Lanczos does that job implicitly.
 
-## 5. Fulqrum's ideas, against this repo
+## 5. A JAX Lanczos on the same operator
+
+`poc/jax_lanczos.py`: a Krylov–Schur thick-restart Lanczos, one jitted `while_loop`, one matvec per step,
+classical Gram–Schmidt twice per step, convergence by the Ritz estimate against `ground_locg`'s
+`rtol·(|θ| + ‖Ax‖)` at 4 eps. `jlM:K` keeps `K` Ritz vectors of an `M`-vector basis at each restart. Same
+harness and operator as §4 (`--ncv 8 20`), so no host copy per matvec here, unlike ARPACK:
+
+| case | `locg` + prefilter | `jl6:2` | `jl8:3` | `jl12:4` | `eigsh20` |
+| --- | --- | --- | --- | --- | --- |
+| `type1` `2^19` | 238 mv, 0.534 s | 62 mv, 1.60× | 58 mv, 1.46× | 52 mv, 1.18× | 61 mv, 0.93× |
+| `type1` `2^21` | 331 mv, 2.173 s | 62 mv, 2.00× | 58 mv, 1.74× | 60 mv, 1.17× | 61 mv, 1.04× |
+| `type2` `2^19` | 460 mv, 1.193 s | 74 mv, 2.78× | 73 mv, 2.45× | 68 mv, 1.93× | 61 mv, 2.07× |
+| `type2` `2^21` | 565 mv, 5.339 s | 94 mv, 2.64× | 83 mv, 2.54× | 76 mv, 1.99× | 71 mv, 2.10× |
+| `O(N)` vectors | 9.0 | 14.0 | 18.0 | 26.0 | 24 (formula) |
+
+Energies agree with `locg` to 3.9e-14 and every recomputed residual is 5e-15–4e-14.
+
+- **The smallest basis wins**: `jl6:2` is 1.60–2.78× faster than `locg` + prefilter, on both fixtures,
+  so on-device Lanczos wins even where host ARPACK did not (`type1`). A larger `M` saves a few matvecs
+  and loses more to the per-step projection against the whole basis.
+- **Memory is `2(M + 1)` vectors, measured by XLA** (temp plus arguments less the operator): 14 at
+  `jl6:2` against `locg`'s 9. The floor is about `M + K + 3`; the remaining excess is one copy of the
+  basis the loop body's output makes into the carry. Two earlier forms held more: `conj(V) @ w`
+  materialized a conjugated basis (`conj(V @ conj(w))` does not), and a restart by in-place updates or a
+  first cycle outside the loop each added a copy, 27 vectors at `M = 8` before those fixes.
+- **The Ritz estimate understates the true residual 2.5–17× at the floor**, checked against a dense
+  `eigvalsh` reference at small `N` (true residual still ~1e-13). No committed script reproduces this
+  check. It is float64 only; the float32 honesty test of Open 1 is not run.
+
+## 6. `"onthefly"` against Fulqrum's matrix-free mode
+
+Both store nothing and recompute every element each matvec. `poc/fulqrum_compare.py --arms sqd-onthefly
+sqd-bcsr fq-free --log2-sizes 12 14`, all cores:
+
+| case | `sqd` `"onthefly"` | `sqd` `"bcsr"` | Fulqrum matrix-free |
+| --- | --- | --- | --- |
+| `type1` `2^12` | 0.438 s | 0.024 s | 0.036 s (12×), 31 mv |
+| `type1` `2^14` | 3.761 s | 0.063 s | 0.040 s (93×), 51 mv |
+| `type2` `2^12` | 1.027 s | 0.033 s | 0.087 s (12×), 41 mv |
+| `type2` `2^14` | 6.968 s | 0.105 s | 0.056 s (123×), 51 mv |
+
+(Speed against `"onthefly"`; energies agree to 3e-14.) `"onthefly"` grows 6.8–8.6× for 4× the states.
+The differences, from `matvec.hpp`: Fulqrum looks a partner up in a hash map rather than binary
+search (`get_xsource`, 66–97% of an `"onthefly"` solve, `CLAUDE.md`); visits each pair once by the
+triangle test, and skips a row on one bit before building its partner; caches the diagonal, where
+`"onthefly"` recomputes it every matvec; threads over row blocks; and makes 31–51 matvecs, where `ground_locg` made 238–565 at §4's sizes.
+Which of these dominates is not separated.
+
+## 7. Fulqrum's ideas, against this repo
 
 From its `core/src` headers (`matvec.hpp`, `csr.hpp`, `diag.hpp`, `bitset_hashmap.hpp`):
 
 | Fulqrum | here | verdict |
 | --- | --- | --- |
-| Lanczos (ARPACK, `ncv` 20) or PRIMME, the solver left to the caller | `ground_locg`, LOBPCG with 7 vectors | the lever (§4); Open 1 |
+| Lanczos (ARPACK, `ncv` 20) or PRIMME, the solver left to the caller | `ground_locg`, LOBPCG with 7 vectors | the lever (§4, §5); Open 1 |
 | OpenMP over 128-row blocks (`FQ_BLK`), the group loop outside the row loop | jaxlib's single-threaded CSR call | the same gap as the unpackaged native handler (`poc/sparse/cpu-kernels.md`, 5–19×) |
 | the lower triangle by the group's highest flipped bit | adopted from this paper | done (`poc/sparse/triangle.md`) |
 | each transition once, atomic updates to both ends | `"pairs"` stores each transition once | done |
-| a hash map with a bucket-occupancy bitset | binary search (`get_xsource`) | helps `"onthefly"` only, which searches per matvec; the Bloom pre-filter, its nearest analogue here, is closed for the stored kernels |
+| a hash map with a bucket-occupancy bitset | binary search (`get_xsource`) | helps `"onthefly"` only, which searches per matvec (§6); the Bloom pre-filter, its nearest analogue here, is closed for the stored kernels |
 | real arithmetic when the operator is real | `.c` is float64 without an odd-Y term, and the vector follows | done |
 | a two-pass, copy-free CSR build | `"bcsr"` from the searched pairs | not needed: our build is faster here (0.457 against 0.644 s) |
 | projectors, ladder operators, spin-sector caches, tensor-product subspaces | Pauli strings only | out of scope; the chemistry results rest on these |
 | drop elements below an absolute tolerance | exact zeros only (`_nonzero_pairs`) | no: it changes the answer |
 
-## 6. Fulqrum's automatic int64
+## 8. Fulqrum's automatic int64
 
 From `core/csrlike.pyx`, `core/spmv.pyx` and `core/csr.pyx`:
 
@@ -136,24 +184,26 @@ solve, so the dtype can be chosen statically, at one extra compiled variant, for
 a complex `"bcsr"` operator). Lifting the cap on `N` itself touches the search, uniquification and every
 index table, and only pays across nodes: `2^31` states hold ~240 GB of solver vectors.
 
-## 7. What it means
+## 9. What it means
 
 - **On one CPU node `sqd` loses 1.24–2.23× to Fulqrum's CSR mode, at comparable memory** (1.92 against
   1.74 GiB, 3.10 against 2.65 GiB at `2^21`), and beats its matrix-free mode ~2×.
 - **Per thread `sqd` is ahead** (§2); the gap is OpenMP and the eigensolver's matvec count.
-- **The eigensolver is the larger lever where matvecs are expensive**: 3.9–8.0× fewer of them, 1.6–2.4× in
-  time on `type2` with host ARPACK, near-matched memory at `ncv=8`. Not yet a case for replacing
-  `ground_locg`: the measurement is host-side, CPU-only, one Hamiltonian family, and ARPACK's memory is a
-  formula.
+- **The eigensolver is the larger lever**: 3.9–8.0× fewer matvecs, and on the device a JAX Lanczos
+  turns that into 1.60–2.78× per solve on both fixtures, at 14 vectors against 9 (§5). With §3's build
+  and check that would put `type1` `2^21` near Fulqrum's all-core 2.63 s — estimated, not measured. Not
+  yet a case for replacing `ground_locg`: CPU only, float64 only, unsharded, one Hamiltonian family.
+- **`"onthefly"` is 12–123× behind Fulqrum's matrix-free mode** (§6), and the gap grows with `N`: the
+  binary search is the one Fulqrum idea that bears on it.
 - **Across nodes neither is measured faster than one node.** `sqd`'s multi-node runs shard memory and
   lose speed (`poc/sqd-multinode.md` §4); Fulqrum's distributed GPU path exists but publishes no numbers.
 - **Chemistry is Fulqrum's domain, not this repo's**: its 10⁸-state Fe₄S₄ result rests on an operator
   representation this repo does not have.
 
-## 8. Open
+## 10. Open
 
-1. **An on-device JAX Lanczos** (thick-restart or implicitly restarted, small `ncv`): its memory from XLA,
-   GPU timing, sharding (the reorthogonalization's reductions are collectives), and the float32
+1. **The JAX Lanczos beyond §5**: the last basis copy (`2(M + 1)` towards `M + K + 3`), GPU timing,
+   sharding (the projections' reductions are collectives), through `sqd` end to end, and the float32
    residual-honesty test that closed `Ax` reuse (`NOTES.md`, "Reusing `Ax`"), since a Lanczos recurrence
    carries its residual too. `CLAUDE.md` requires that measurement before any switch.
 2. **PRIMME**, which the paper's chemistry runs used (`PRIMME_LOBPCG_OrthoBasis` with a dynamic-shift
@@ -161,16 +211,17 @@ index table, and only pays across nodes: `2^31` states hold ~240 GB of solver ve
    which is not one of the bound-derived shifts `NOTES.md` closes — unchecked whether any of its six
    rejected routes covers it.
 3. **Fulqrum on a GPU and across GPUs**, against `sqd` on the same hardware.
-4. **The int64 entry path** (§6), and whether jaxlib's `BCSR` requires `indptr` and `indices` to share
+4. **The int64 entry path** (§8), and whether jaxlib's `BCSR` requires `indptr` and `indices` to share
    a dtype, as SciPy does.
 5. **Other fixtures**: one Hamiltonian family, Hamming-shell subspaces, sizes to `2^21`.
 
-## 9. The scripts
+## 11. The scripts
 
 | script | measures | arguments |
 | --- | --- | --- |
-| `poc/fulqrum_compare.py` | §1–§2: whole solves of `sqd` and Fulqrum, one subprocess per arm, with RSS | `--fulqrum-python` (required), `--num-qubits` 60, `--patterns` type1–4, `--delta` 0.5, `--log2-sizes` 17 19 21, `--arms` sqd-bcsr sqd-pairs fq-csr fq-free, `--repeats` 3, `--threads` |
-| `poc/lanczos_vs_locg.py` | §4: `ground_locg` against ARPACK on one `"bcsr"` operator | `--num-qubits` 60, `--patterns` type1 type2, `--delta` 0.5, `--log2-sizes` 19 21, `--ncv` 8 20 40, `--rounds` 5 |
+| `poc/fulqrum_compare.py` | §1–§2, §6: whole solves of `sqd` and Fulqrum, one subprocess per arm, with RSS | `--fulqrum-python` (required), `--num-qubits` 60, `--patterns` type1–4, `--delta` 0.5, `--log2-sizes` 17 19 21, `--arms` sqd-bcsr sqd-pairs fq-csr fq-free (any `sqd-<Matvec>`), `--repeats` 3, `--threads` |
+| `poc/lanczos_vs_locg.py` | §4–§5: `ground_locg` against ARPACK and the JAX Lanczos on one `"bcsr"` operator | `--num-qubits` 60, `--patterns` type1 type2, `--delta` 0.5, `--log2-sizes` 19 21, `--ncv` 8 20 40 (§5: 8 20), `--jl` 6:2 8:3 12:4, `--rounds` 5 |
+| `poc/jax_lanczos.py` | §5's solver, `lanczos_ground(matvec, x0, args, m, keep, max_matvecs, rtol)`; a module, no CLI | — |
 | `poc/sparse/gpu_bcsr.py` | §3's stage split (run on CPU; written for the GPU `"bcsr"`/`"pairs"` question) | `--num-qubits`, `--patterns`, `--delta`, `--log2-sizes`, `--repeats`, `--rounds`, `--oracle-log2`, `--device` |
 
 Fulqrum is not a dependency. It is built into its own interpreter, which `fulqrum_compare.py` runs as a

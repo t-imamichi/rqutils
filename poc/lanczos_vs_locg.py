@@ -39,6 +39,7 @@ from scipy.sparse.linalg import LinearOperator, eigsh
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # poc/, for its fixtures
 from eigenpair_check_scale import hamming_shells, patterns, xxz
+from jax_lanczos import lanczos_ground
 
 import rqutils.sqd._sparse as sm
 from rqutils.ground_locg import ground_locg
@@ -52,6 +53,9 @@ parser.add_argument("--patterns", nargs="+", default=["type1", "type2"])
 parser.add_argument("--delta", type=float, default=0.5)
 parser.add_argument("--log2-sizes", type=int, nargs="+", default=[19, 21])
 parser.add_argument("--ncv", type=int, nargs="+", default=[8, 20, 40])
+parser.add_argument(
+    "--jl", nargs="+", default=["6:2", "8:3", "12:4"], help="m:keep per JAX Lanczos arm"
+)
 parser.add_argument("--rounds", type=int, default=5)
 options = parser.parse_args()
 n = options.num_qubits
@@ -139,6 +143,23 @@ def arpack_arm(apply, args, ncv):
     return call, matvecs
 
 
+def jl_arm(apply, args, m, keep):
+    """``(call, matvecs, held bytes)``: ``poc/jax_lanczos.py`` on the device, ``m`` vectors, ``keep`` kept."""
+    solve = jax.jit(lambda x0, args: lanczos_ground(apply, x0, args, m=m, keep=keep))
+
+    def call(x0):
+        theta, x, _, converged, _ = jax.block_until_ready(solve(x0, args))
+        assert bool(converged)
+        return float(theta), np.asarray(x)
+
+    def matvecs(x0):
+        return int(solve(x0, args)[2])
+
+    stats = solve.lower(x0_of(args), args).compile().memory_analysis()
+    held = stats.temp_size_in_bytes + stats.argument_size_in_bytes  # ty: ignore[missing-union-attribute]
+    return call, matvecs, held - sum(a.nbytes for a in args)
+
+
 def residual(apply, args, eigval, eigvec):
     av = np.asarray(jax.jit(apply)(jnp.asarray(eigvec), *args))
     return float(np.linalg.norm(av - eigval * eigvec) / np.linalg.norm(eigvec))
@@ -155,6 +176,10 @@ for pattern in options.patterns:
         for name, pf in (("locg+pf", (32, 2)), ("locg", None)):
             call, matvecs, b = locg_arm(apply, args, hi, pf)
             arms[name], held[name] = (call, matvecs), b / vec_bytes
+        for spec in options.jl:
+            m, keep = map(int, spec.split(":"))
+            call, matvecs, b = jl_arm(apply, args, m, keep)
+            arms[f"jl{m}:{keep}"], held[f"jl{m}:{keep}"] = (call, matvecs), b / vec_bytes
         for ncv in options.ncv:
             arms[f"eigsh{ncv}"], held[f"eigsh{ncv}"] = arpack_arm(apply, args, ncv), ncv + 4
         results = {name: call(x0) for name, (call, _) in arms.items()}  # warm-up: compiles
