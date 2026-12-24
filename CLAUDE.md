@@ -43,15 +43,18 @@ When a rule needs evidence, it points there rather than restating it.
   `rev-list --left-right --count` can report `0 0` for commits that were never pushed — and the reverse.
 - **`git branch -r --contains <sha>` plus `git reflog show origin/<branch>` is the reliable check**
   before amending, rebasing, or any force-push. The reflog distinguishes `update by push` from a fetch.
-- **`dev` is the only live branch.** `main` is the PR target and a strict ancestor holding nothing
-  unique. `metal` is a stale reference branch — do not merge it, and do not delete it: it alone holds
-  the segment-sum diagonal builder for ragged X groups. It is *ahead* of `dev` in commit count, which
-  makes it look like pending work; it is not. A closed idea's record is its note, not a kept branch.
+- **`dev` is this line's only live branch; `main` is upstream's, and the two have diverged.** They
+  share only `dc63162`: with `origin/main` at `9b1450b` (2026-12-17) `dev` holds 610 commits it lacks and
+  `origin/main` 73 that `dev` lacks (sharded `uniquify_states` and `get_xsource`, `orth=` excited
+  states in `ground_locg`), by another maintainer, through merged PRs. `main` keeps a single
+  `rqutils/sqd.py` and the older `ground_locg` signature, so **a `dev → main` PR is a reconciliation, not
+  a fast-forward**, and a change for upstream is built against `main`'s code, not ported from `dev`.
+  Local `main` only tracks `origin/main` (a strict ancestor of it); never commit to it.
+- **`metal` is a stale reference branch** — do not merge it, and do not delete it: it alone holds the
+  segment-sum diagonal builder for ragged X groups. It is *ahead* of `dev` in commit count, which makes
+  it look like pending work; it is not. A closed idea's record is its note, not a kept branch.
 - **Integrate with `git merge --ff`**, not `--no-ff`. Older history shows merge commits; that is not the
   convention to follow.
-- **`origin/main` holds a commit local `main` lacks** (`ec93bf2`, a docs-URL change in `pyproject.toml`).
-  The reflog shows a real `pull`, so it is genuine remote work, not stale-fetch noise — a `dev → main` PR
-  reverts it unless picked up first.
 - **A background review agent may `git stash` your working tree.** One silently reverted an in-progress
   edit mid-turn; the "file modified on disk" warning was the only signal. Commit before running one.
 - **Worktrees need `worktree.baseRef: "head"`** (already set in `.claude/settings.json`). The default
