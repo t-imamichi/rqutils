@@ -145,13 +145,12 @@ Two ceilings, and they bind at very different sizes (`poc/fulqrum.md` §8, `mark
 jitted solve, so pick int32 or int64 statically from it, at one extra compiled variant. Below the ceiling,
 the int32 path stays byte-identical.
 
-- [ ] Find which arrays must widen. Columns and rows stay below `N`, so only the entry offsets need
-  int64: `"bcsr"`'s `indptr`, and `"pairs"`' chunk offsets and build accumulators. Then check two
-  things:
-  - whether jaxlib's `BCSR` accepts an int64 `indptr` with int32 `indices`. SciPy requires one dtype
-    for both, which would cost +4 B per entry (+20% on a complex `"bcsr"` operator) rather than +4 B per
-    row;
-  - whether the cuSPARSE lowering (item 1) accepts it, since it is documented for int32 indices.
+- [ ] Widen `"bcsr"`'s `indptr` and `indices` together, at +4 B per entry (+20% on a complex
+  operator). Measured on a CPU (jax 0.12.1, 2026-12-24): jaxlib's native CSR call takes int32/int32 or
+  int64/int64, but **a mixed pair silently falls back** to the generic path, with the right answer.
+  Assert the native call in the test, as `TestBcsrKernel` does for `data`'s dtype. For `"pairs"`, widen
+  the chunk offsets and build accumulators.
+- [ ] Check whether the cuSPARSE lowering (item 1) accepts int64 at all. It is documented for int32.
 - [ ] Replace `_check_entries`' raise with the dtype choice, keeping a raise for anything that cannot
   widen.
 - [ ] Test the switch without a 2^31-entry fixture: patch the threshold down in a fresh subprocess,
@@ -173,8 +172,8 @@ The end state items 1 and 3 point to. This is a clean break (no compatibility sh
 migrates to it rather than living beside it: the MLX port is the precedent for not keeping two solver
 implementations. It is about 550 lines against today's ~3,500 for the same job.
 
-**Gates**: item 1 (`BCSR` reaches cuSPARSE on the GPU), and item 3's gates (spinchain's Hamiltonian,
-sharded timing). Until both pass, build it as a prototype and A/B it against `sqd`.
+**Targets**: one device, a mesh and multiple nodes. **Gates**: item 1 (`BCSR` reaches cuSPARSE on the GPU),
+and item 3's gates (spinchain's Hamiltonian, sharded timing). Until both pass, build it as a prototype and A/B it against `sqd`.
 
 **Public surface: two functions, Qiskit types in and out.**
 
@@ -201,12 +200,41 @@ the device:
 **States in `BitArray`'s layout.**
 
 - [ ] Accept Qiskit's `BitArray` directly, plus a bool `[N, n]` array where column `q` is qubit `q`,
-  packed once into the same layout. The layout is packed big-endian bytes with bit 0 in the last byte's
-  low bit; verify it first with a round trip against `BitArray.get_bitstrings()`.
-- [ ] Sort, deduplicate and search the rows as fixed-width byte strings. In that layout `memcmp` order is
-  numeric order. Use `uint64` keys as a fast path for `n ≤ 64`.
+  packed once into the same layout. Verified (qiskit 2.6.3, n = 5, 8, 13, 60):
+  - uint8 rows, big-endian, bit `q` at byte `nbytes − 1 − q//8`, position `q % 8`;
+  - `get_bitstrings()` puts bit `q` at character `n − 1 − q`;
+  - `BitArray.from_bool_array(b, order="little")` takes column `q` = bit `q` directly and round-trips
+    exactly, equal to `np.packbits` of the reversed, left-padded columns.
+- [ ] Sort, deduplicate and search the rows as fixed-width byte strings. `memcmp` order is numeric order
+  (verified with the layout). Use `uint64` keys as a fast path for `n ≤ 64`.
 - [ ] Return the basis in the same layout. A `BitArray` is indexed by classical bit, so the qubit map
   stays the caller's.
+
+**Sharded and multi-node: a row-partitioned BCSR.**
+
+- [ ] Give each device a contiguous block of rows, split by **entry count**, not row count, as
+  `"pairs"`' term-parallel slices are. Its output is then the `P('x')` slice the Lanczos vector already
+  uses, with the basis sharded as now (3 all-reduces per step).
+- [ ] Renumber each block's columns to the distinct ones it touches, with a local column map. One
+  gather per matvec brings in those vector entries, as `sqd`'s single all-gather does today.
+- [ ] Keep each block's `indptr` and `indices` int32 whenever the block's own entries fit, even past
+  2^31 global states or entries. Only the column map is int64, and it is a plain gather, outside the
+  CSR call's dtype pairing. This makes item 5 mostly unnecessary for this design.
+- [ ] First build: every process holds all samples on the host, deduplicates and sorts them identically,
+  and builds only its own row block. That is 8 B per state at n = 60, ~17 GB per node at 2^31 states. A
+  partner can be any state, so the search needs the whole sorted list. This also removes "every
+  process builds the whole operator", the reason multi-process `"pairs"` has never run.
+- [ ] Later, if host memory binds: range-partition the states with exchanged splitters, as
+  `poc/partition-states.md` built bit-identical for `uniquify_states`.
+- [ ] Measure per-device memory, not only time. For a general Hamiltonian the gather reaches arbitrary
+  columns, so a matvec still holds about a full vector: the `13 N`-style floor.
+- [ ] Test on real processes. Virtual devices cannot reach the multi-process failure class. Follow
+  `CLAUDE.md`'s rules:
+  - read host scalars through `_host_scalar`;
+  - assert `addressable_shards` against `sharding.num_devices`;
+  - put no collective behind a host-side conditional. The Lanczos's `verify` is a `lax.cond` inside the
+    jit with a replicated predicate, which is safe.
+  - Follow `examples/svsim.py`'s per-rank output convention for the returned vector.
 
 **Kept, ported with their tests:**
 
@@ -217,9 +245,6 @@ the device:
 
 **Open:**
 
-- [ ] **Mesh.** `"bcsr"` has no sharded form, and spinchain uses a mesh. Either design a
-  row-partitioned BCSR, tested on real processes, or the package is single-device. This is the deciding
-  design question: keeping `"pairs"` for the mesh breaks "only `bcsr`".
 - [ ] **Memory.** `"bcsr"` stores every entry. At `type2`'s density it is 0.22–0.23× `"tables"` on a CPU,
   but a denser Hamiltonian has no fallback kernel.
 - [ ] **`svsim`** also uses `PauliSumXZ` to compile gates. Give it its own small form, or leave it out of
