@@ -2483,6 +2483,8 @@ GH200 tuned (`2^17`, ×2 grid), `"ell"` against `"pairs"` per iteration is 0.28�
 and 1.25×/0.70× (`type2`), always at more memory and a 4.8 s build; on CPU a near-tie. `"csr"` is dominated
 on both backends. Both are removed from `Matvec`; their builders and kernels live on in `poc/`. `poc/sparse/tune.md` §3
 
+**Not a verdict on CSR layouts (2026-12-24):** this `"csr"` applied row-sorted entries as a scatter; `jax.experimental.sparse.BCSR`, untried until 2026-12-20, lowers to jaxlib's native row reduction and became `Matvec.BCSR`. `poc/sparse/cpu-kernels.md`
+
 ### sqd sparse kernels: a state-major `(N, 2)` gather layout loses on CPU (2026-10-01)
 
 M1, n=60 `type1`, `2^17`/`2^19`: gathering from `(N, 2)` instead of `(2, N)` is 0.83–0.87× on the matvec

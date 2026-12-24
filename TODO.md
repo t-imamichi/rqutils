@@ -1,0 +1,108 @@
+# TODO
+
+Open work as of 2026-12-24, on `dev` at `297b74d`. Each item names what decides it, and where to read
+first.
+
+## 1. Evaluate `Matvec.BCSR` on a GPU
+
+`"bcsr"` is measured on a CPU only (`poc/sparse/cpu-kernels.md`), where its speed is jaxlib's CSR call.
+On a GPU the question is whether `jax.experimental.sparse.BCSR` reaches cuSPARSE or silently falls back.
+`poc/sparse/gpu_bcsr.py` is written for this and smoke-tested off a GPU only.
+
+- [ ] Run `uv run python poc/sparse/gpu_bcsr.py --device 0`. Its defaults are `type1`–`type4` at
+  `2^17 2^19 2^21`, 3 repeats and 30 matvec rounds.
+- [ ] Check the `kernel` line first. An empty custom-call list for `bcsr` is the fallback, and its
+  timings then measure the wrong kernel. The CPU call is skipped the same way when `data`'s dtype
+  differs from the vector's.
+- [ ] Compare `bcsr` against `pairs`:
+  - the solve's build, solve and check stages;
+  - `peak` device memory;
+  - the one-vector and `(2, N)` matvecs, by paired win count.
+- [ ] If `bcsr` wins on the GPU too, decide whether it should replace `INDICES` as `sqd`'s default for
+  spinchain-sized runs. That default is kept for generality (`poc/sparse/gpu.md`).
+- [ ] Write `poc/sparse/gpu-bcsr.md` following `poc/sparse/pairs.md`, and add a `NOTES.md` verdict.
+- [ ] While on the GPU, run `poc/lanczos/end_to_end.py` too (item 2, gate 3).
+
+## 2. Lanczos integration
+
+A jitted thick-restart Lanczos makes whole `sqd()` calls 1.43–5.29× faster on every kernel, at
+`ground_locg`'s 9 vectors, and is honest in float32 once it verifies (`poc/lanczos/lanczos.md`). That is
+measured on a CPU, on one Hamiltonian family, to `2^21`.
+
+**Gates, before any library change:**
+
+- [ ] **Spinchain's Hamiltonian at its sizes**: `TABLES` at N ≥ 1.5M, with their `atol`/`rtol`, a mesh,
+  and near-degenerate gaps. This is the gate that decides it (`lanczos.md` Open 1). It needs a fixture
+  built from their Hamiltonian, not `xxz`.
+- [ ] **Sharded timing on a real interconnect.** Only the collective counts are measured (`lanczos.md`
+  §5), and `poc/sqd-multinode.md` §4 shows multi-node runs losing speed today.
+- [ ] **GPU timing** of `end_to_end.py`.
+
+**Design, if the gates pass.** This is a clean break with no compatibility shims, per the agreed direction:
+
+- [ ] Choose the interface. `sqd`'s solver options shrink to `rtol`, `atol`, `maxiter` and the basis shape
+  `(m, keep)`. `prefilter`, `prefilter_hi` and `batch_matvec` raise `TypeError`, as `cache_level` and
+  `tol` do. `ground_locg` goes, along with `eigenpair_3x3` (Cardano) and the Chebyshev prefilter.
+- [ ] Carry over `ground_locg`'s guard contracts, each with a test that fails without it:
+  - a zero or non-finite start returns NaN with `converged=False`;
+  - a zero `β` (an invariant subspace) beyond the current guard;
+  - `atol`, and the accept-anything checks `_check_tols` makes;
+  - the `debug` trajectory, or a replacement instrument;
+  - a stop when the tolerance is below the floor (untested: no case reached one).
+- [ ] Keep `verify` plus the fresh restart as the only convergence path. The Ritz estimate alone overclaims
+  up to 6.5× in float32 and 1.28× in float64 (`lanczos.md` §4).
+- [ ] Keep the `M + 3` memory form: one `dynamic_update_slice` of the head rows, with stale rows masked
+  (`lanczos.md` §3). Assert the vector count with `memory_analysis` in a test, since four natural forms
+  hold 14–27 vectors.
+- [ ] Port the sharded form (`P(None, *spec)` basis, replicated coefficients). Add a `test/sharded/*.py`
+  case asserting the collective counts and the eigenvector spec.
+- [ ] Rewrite `CLAUDE.md`'s `ground_locg.py` section and the closed investigations that assume LOBPCG:
+  Davidson, the `(3, N)` restack, the `Ax` reuse, the 7-vector working set.
+- [ ] Decide on degeneracy separately. Spinchain's request D2 (the degenerate ground eigenspace) needs a
+  block Lanczos, which is unmeasured.
+
+## 3. Port important `dev` changes to upstream `main`
+
+`main` and `dev` share only `dc63162`. `origin/main` (`9b1450b`) still has a single `rqutils/sqd.py`, its
+`ground_locg` with `tol=` and `orth=`, and `from_paulisum(force_real=)`. So each port is built against
+`main`'s code as a small PR, not cherry-picked (`CLAUDE.md`, Git). Fetch first: `origin/main` is as of
+the last fetch.
+
+**Silent wrong answers, still present on `main`, in order of how directly they hit a user.** These are
+checked against `origin/main`'s source.
+
+- [ ] **The `n` factor in the convergence scale.** `ground_locg.py` has `reltol *= xcurr.shape[0]`, and
+  at large `n` the bound exceeds `‖A‖`, so the first iterate can report convergence on an arbitrary
+  eigenpair. `dev`'s rule: `CLAUDE.md`, "Do not put an `n` factor in `rtol`'s scale". The smallest port
+  drops the factor. The full `atol`/`rtol` split is a signature change, which is upstream's call.
+- [ ] **A one-hot seed at the diagonal minimum.** `run_sqd`'s `vinit` is an index (`jnp.argmin`). A
+  one-hot cannot leave its connected component, so a Hamiltonian that splits into blocks returns that
+  block's minimum. `dev` uses a pseudo-random spread (`_spread_seed`) plus a weight carrying the seed
+  component's sign.
+- [ ] **Multi-process scalar read.** `sqd` does `float(result[0])`, which raises "spans non-addressable
+  devices" on a multi-process mesh (`CLAUDE.md`, `_host_scalar`; `poc/sqd-multinode.md` §1). The port is
+  a non-collective local read.
+- [ ] **A zero or non-finite iterate reports convergence.** There is no `isfinite` guard. A zero start
+  returns a converged `0.0` (`NOTES.md`, "ground_locg.ground_locg: a zero or non-finite iterate reported
+  convergence").
+- [ ] **A non-finite coefficient reaches the solve.** `from_paulisum` has no check. `dev` raises
+  `ValueError`.
+- [ ] **`hproj(unique_states=True)` on unsorted or duplicated input** returns a non-symmetric projection
+  without raising. `dev` raises.
+- [ ] **No independent residual check after the solve.** `dev`'s `sqd` recomputes the residual and raises
+  `EigenpairCheckError`. It is larger to port, and it is what caught several of the defects above.
+
+**Features: offer, don't push.** These are upstream's call, and each is larger:
+
+- [ ] `Matvec` kernels, including `"pairs"`/`"bcsr"` (sparse, 1.3–5.0× on a CPU) and the real-group float64
+  diagonal cache.
+- [ ] The Chebyshev prefilter (1.49× median end to end), or the Lanczos instead, if item 2 lands first.
+- [ ] `batch_matvec`, which cuts the sharded all-gathers 3 → 2.
+
+**Process:**
+
+- [ ] Open an issue first, listing the defects with their reproducers, before any PR. `main`'s
+  maintainer works through reviewed PRs, and `orth=` excited states and the sharded `uniquify_states`
+  exist only there.
+- [ ] Each PR gets a regression test that fails on `main` as it is: an independent reference, not
+  self-consistency (`CLAUDE.md`, Writing tests).
