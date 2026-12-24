@@ -230,6 +230,31 @@ All verified, all with the prefilter unless `-nopf`:
   `ground_locg`'s vector work per iteration, not its matvec count, and no matvec reuse inside it closes
   that.
 
+### 5.5 Through `sqd` end to end: 1.43–5.29×, every kernel
+
+`poc/sqd_lanczos.py`: whole `sqd()` calls, build and check included, each solve in its own subprocess,
+the median of 3 warm calls. A Lanczos child rebinds the name `_solve` reads, `ground_locg`, to a
+`jl6:2` adapter before anything is traced, so the seed vector, the kernel, the build and `sqd`'s
+residual check are all as shipped; every child reports whether its patch took (`traces=1`, `0` for
+the shipped arm). The adapter ignores `prefilter` and maps `maxiter` to `3 × maxiter` matvecs.
+
+| kernel | `type1` `2^19` | `type1` `2^21` | `type2` `2^19` | `type2` `2^21` |
+| --- | --- | --- | --- | --- |
+| `bcsr` | 0.816 s → 1.44× | 3.840 s → 1.89× | 1.308 s → 1.48× | 7.193 s → 2.05× |
+| `pairs` | 0.745 s → 1.43× | 4.514 s → 2.10× | 3.665 s → 2.51× | 22.183 s → 2.92× |
+| `indices` | 12.636 s → 3.03× | 83.812 s → 4.35× | 24.176 s → 3.20× | 135.737 s → 3.87× |
+| `tables` | 5.999 s → 2.65× | 38.848 s → 4.13× | 14.743 s → 3.09× | 84.570 s → 3.75× |
+| `onthefly` (`2^12`, `2^14`) | 0.439 s → 4.84× | 3.800 s → 5.29× | 1.031 s → 4.01× | 7.085 s → 4.13× |
+
+(Shipped `sqd`'s time, then the Lanczos's speed against it; `onthefly`'s columns are `2^12` and `2^14`.)
+Every Lanczos solve passes `sqd`'s own check (recomputed residual 7.5e-15–3.0e-14 against thresholds
+3.4e-13 / 6.0e-13) and matches the shipped energy to 1.4e-14.
+
+- **The gain grows with `N` and is largest where the matvec is dearest**: 3.0–4.4× on the dense kernels
+  `TABLES` and `INDICES`, against 1.4–2.9× on the sparse ones, whose build and check are a larger share.
+- **`"bcsr"` through `sqd` now roughly matches Fulqrum's all-core CSR**: 2.04 / 3.50 s at `2^21` against
+  §1's 2.63 / 3.21 s, from separate runs of the same machine.
+
 ## 6. `"onthefly"` against Fulqrum's matrix-free mode
 
 Both store nothing and recompute every element each matvec. `poc/fulqrum_compare.py --arms sqd-onthefly
@@ -298,8 +323,10 @@ index table, and only pays across nodes: `2^31` states hold ~240 GB of solver ve
   turns that into 1.65–2.80× per solve on both fixtures at the same 9 vectors, honest in float32 once it
   verifies its convergence and restarts fresh on a failed check (§5). With §3's build
   and check that would put `type1` `2^21` near Fulqrum's all-core 2.63 s — estimated, not measured. Not
-  yet a case for replacing `ground_locg`: CPU only, its sharding counted but not timed (§5.3), outside
-  `sqd`, one Hamiltonian family.
+  yet a case for replacing `ground_locg`: CPU only, its sharding counted but not timed (§5.3), one Hamiltonian
+  family, and none of `ground_locg`'s tests.
+- **Through `sqd` the Lanczos is 1.43–5.29× faster on every kernel** (§5.5), 3.0–4.4× on the dense ones
+  spinchain runs, and every result passes `sqd`'s own residual check.
 - **`ground_locg` itself has no comparable lever**: carrying images with a verified decision, the shape
   `NOTES.md` left unmeasured, is honest but buys 1.09–1.22× at +1 vector (§5.4).
 - **`"onthefly"` is 12–123× behind Fulqrum's matrix-free mode** (§6), and the gap grows with `N`: the
@@ -312,7 +339,7 @@ index table, and only pays across nodes: `2^31` states hold ~240 GB of solver ve
 ## 10. Open
 
 1. **The JAX Lanczos beyond §5**: GPU timing, sharded timing on a real interconnect (§5.3 counts
-   only), through `sqd` end to end, other Hamiltonians, and `ground_locg`'s
+   only), other Hamiltonians (spinchain's, `TABLES` at N ≥ 1.5M, near-degenerate gaps), and `ground_locg`'s
    guard contracts (a zero or non-finite start, a zero `β`, `debug`). A restart cap or a stagnation stop
    for a tolerance below the floor is untested: no case here reached one.
 2. **PRIMME**, which the paper's chemistry runs used (`PRIMME_LOBPCG_OrthoBasis` with a dynamic-shift
@@ -332,6 +359,7 @@ index table, and only pays across nodes: `2^31` states hold ~240 GB of solver ve
 | `poc/lanczos_vs_locg.py` | §4–§5.4: `ground_locg` against ARPACK, the JAX Lanczos and `poc/locg_reuse.py` on one `"bcsr"` operator | `--num-qubits` 60, `--patterns` type1 type2, `--delta` 0.5, `--log2-sizes` 19 21, `--ncv` 8 20 40 (§5: 8 20), `--jl` 6:2 8:3 12:4, `--reuse` 1 2 1-nopf, `--rounds` 5 |
 | `poc/jax_lanczos.py` | §5's solver, `lanczos_ground(matvec, x0, args, m, keep, max_matvecs, rtol, verify)`; a module, no CLI | — |
 | `poc/lanczos_collectives.py` | §5.3: collectives per loop body on 4 virtual devices | `--n` 4096 |
+| `poc/sqd_lanczos.py` | §5.5: whole `sqd()` calls, shipped against a `jl6:2` adapter, one subprocess per solve | `--num-qubits` 60, `--patterns` type1 type2, `--delta` 0.5, `--kernels` bcsr pairs indices (§5.5 adds tables), `--log2-sizes` 19 21, `--onthefly-log2` 12 14, `--arms` locg jl6:2, `--repeats` 3 |
 | `poc/locg_reuse.py` | §5.4's solver, `locg_reuse(matvec, x0, args, hi, fresh, verify, maxiter, rtol, prefilter)`; a module, no CLI | — |
 | `poc/lanczos_f32.py` | §5.2, §5.4: float32 honesty of the Lanczos, `poc/locg_reuse.py` and `ground_locg` | `--num-qubits` 60, `--patterns` type1 type2, `--delta` 0.5, `--log2-sizes` 16 19, `--starts` 4, `--jl` 6:2 8:3 12:4, `--rtol-eps` 4 1 0.5 |
 | `poc/sparse/gpu_bcsr.py` | §3's stage split (run on CPU; written for the GPU `"bcsr"`/`"pairs"` question) | `--num-qubits`, `--patterns`, `--delta`, `--log2-sizes`, `--repeats`, `--rounds`, `--oracle-log2`, `--device` |
