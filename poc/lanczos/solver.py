@@ -1,11 +1,12 @@
 r"""Thick-restart Lanczos for the lowest eigenpair, in JAX: a Krylov--Schur prototype for ``lanczos.md``.
 
 One matvec per step, against ``ground_locg``'s three per iteration. The basis is one ``(m + 1, N)``
-array: rows ``0..m-1`` span the Krylov space and row ``m`` holds the next direction ``f``; rows past the
+array: rows ``0..m-1`` span the Krylov space and row ``m`` holds the next direction ``f``. Rows past the
 current step are stale and masked out of each projection, so a restart writes only its ``keep + 1`` head
-rows and the solve holds ``m + 3`` vectors (XLA). Each step orthogonalizes by classical Gram--Schmidt
-twice, as ``ground_locg``'s two passes, and fills one column and row of the Hermitian projection ``H``
-from the coefficients. After ``m`` vectors, ``eigh`` on the small ``H`` gives Ritz pairs; the ``keep``
+rows and the solve holds ``m + 3`` vectors (XLA).
+
+Each step orthogonalizes by classical Gram--Schmidt twice, as ``ground_locg``'s two passes, and fills
+one column and row of the Hermitian projection ``H`` from the coefficients. After ``m`` vectors, ``eigh`` on the small ``H`` gives Ritz pairs; the ``keep``
 lowest become the basis head and ``f`` follows them, with the arrowhead coupling
 
 .. math::

@@ -94,7 +94,7 @@ def _step(matvec, args, rtol, fresh, verify, s):
         met, axnext, aynext, rnext, extra = jax.lax.cond(
             met & jnp.isfinite(theta),
             check,
-            lambda _: (met & False, axnext, aynext, rnext, 0),
+            lambda _: (jnp.zeros_like(met), axnext, aynext, rnext, 0),
             None,
         )
         count = count + extra
@@ -105,16 +105,18 @@ def _step(matvec, args, rtol, fresh, verify, s):
 
 @functools.partial(jax.jit, static_argnames=("matvec", "fresh", "verify", "maxiter", "prefilter"))
 def locg_reuse(
-    matvec, x0, args, hi, fresh=1, verify=True, maxiter=2000, rtol=None, prefilter=(32, 2)
+    matvec, x0, args, hi=None, fresh=1, verify=True, maxiter=2000, rtol=None, prefilter=(32, 2)
 ):
-    """``(theta, x, niter, converged, matvecs)``; ``hi`` is ``prefilter``'s bound on ``lambda_max``."""
+    """``(theta, x, matvecs, converged)``; ``hi`` is ``prefilter``'s bound on ``lambda_max``."""
     rtol = 4 * np.finfo(x0.real.dtype).eps if rtol is None else rtol
     x0 = gl.normalize(x0)
     count = 0
     if prefilter is not None:
         x0 = gl._chebyshev_prefilter(matvec, args, x0, *prefilter, hi)
         count = prefilter[0] * prefilter[1]
-    ctx = gl._LocgContext(matvec, args, 0.0, rtol, True, False, logging.WARNING)
+    ctx = gl._LocgContext(
+        matvec, args, atol=0.0, rtol=rtol, batch_matvec=True, debug=False, log_level=logging.WARNING
+    )
     seed, _ = gl._body_iter0(ctx, x0)
     first, _ = gl._body_iter1(ctx, seed.x, seed.r, seed.ax, seed.rho)
     ay = matvec(first.y, *args) if fresh == 1 else jnp.zeros_like(first.y)
@@ -125,4 +127,4 @@ def locg_reuse(
         lambda s: _step(matvec, args, rtol, fresh, verify, s),
         state,
     )
-    return state.theta, state.x, state.niter, state.converged, state.count
+    return state.theta, state.x, state.count, state.converged

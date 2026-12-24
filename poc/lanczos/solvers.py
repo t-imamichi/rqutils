@@ -5,20 +5,25 @@ against ``sqd``'s ~424. This isolates that from every kernel difference: every a
 ``"bcsr"`` operator, built as ``sqd`` builds it, from the same uniform start vector (Fulqrum's
 ``v0``). Fixture: ``common.py``.
 
-Arms: ``locg`` (``ground_locg`` as ``sqd`` runs it: ``batch_matvec``, ``rtol`` 4 eps) with the default
-``prefilter=(32, 2)`` and without it, and ``eigsh(k=1, which="SA", tol=0)`` at each ``--ncv``
-(``ncv=8`` is LOBPCG's 7-vector working set, 20 SciPy's default and what Fulqrum ran), and
-``solver.py`` on the device at each ``--jl m:keep``, its default ``verify``, and
-``locg_reuse.py`` at each ``--reuse`` (``r1``: one fresh image per iteration, verified;
-``-nopf`` without the prefilter; ``r3`` is the rebuild check, whose matvecs must equal ``locg+pf``'s). Reported:
+Arms, each ``common.py``'s:
+
+* ``locg+pf`` / ``locg``: ``ground_locg`` as ``sqd`` runs it (``batch_matvec``, ``rtol`` 4 eps), with
+  the default ``prefilter=(32, 2)`` and without it.
+* ``jlM:K``: ``solver.py`` on the device at each ``--jl``, its default ``verify``.
+* ``rF``: ``locg_reuse.py`` at each ``--reuse``, ``F`` fresh images per iteration, verified; ``-nopf``
+  without the prefilter. ``r3`` is the rebuild check: its matvecs must equal ``locg+pf``'s.
+* ``eigshK``: ``eigsh(k=1, which="SA", tol=0)`` at each ``--ncv`` (8 is LOBPCG's 7-vector working set,
+  20 SciPy's default and what Fulqrum ran).
+
+Reported:
 
 * ``matvecs``: a batched pair as two; ``ground_locg``'s from its iteration count (``3 n + 3`` plus
   the prefilter's 64), the others' counted by the solver or by ``eigsh``'s operator.
 * ``resid``: ``||Av - theta v|| / ||v||``, recomputed from the returned pair.
 * ``min`` / ``med``: wall time over ``--rounds`` interleaved warm rounds, the arms alternating.
-* ``vectors``: the ``O(N)`` buffers each holds -- XLA's ``memory_analysis`` of the jitted solve for
-  ``locg``, ``jl`` and ``r`` (temp plus arguments less the operator, per vector's bytes), ARPACK's ``ncv + 4`` from its documented
-  workspace (``v``, three work vectors, ``resid``). The second is a formula, not a measurement.
+* ``vectors``: the ``O(N)`` buffers each holds. For the device arms, XLA's ``memory_analysis`` of the
+  jitted solve (``common.held_vectors``); for ARPACK, ``ncv + 4`` from its documented workspace -- a
+  formula, not a measurement.
 
 ARPACK runs on the host: each matvec moves the vector to and from the JAX device, which on CPU is a
 copy each way, and its own vector work uses the host BLAS. Off a CPU that transfer is not free.
@@ -35,12 +40,18 @@ import time
 import jax
 import jax.numpy as jnp
 import numpy as np
-from common import add_fixture_args, apply, held_vectors, operator, residual, uniform
-from locg_reuse import locg_reuse
+from common import (
+    add_fixture_args,
+    apply_jit,
+    held_vectors,
+    lanczos,
+    locg,
+    operator,
+    residual,
+    reuse,
+    uniform,
+)  # fmt: skip
 from scipy.sparse.linalg import LinearOperator, eigsh
-from solver import lanczos_ground
-
-from rqutils.ground_locg import ground_locg
 
 parser = argparse.ArgumentParser()
 add_fixture_args(parser, [19, 21])
@@ -55,45 +66,14 @@ parser.add_argument("--rounds", type=int, default=5)
 options = parser.parse_args()
 
 
-def locg(x0, args, hi, prefilter):
-    """``ground_locg`` as ``sqd`` runs it; matvecs ``3`` per iteration, the seed steps' 3, the prefilter's."""
-    eigval, eigvec, iters, converged = ground_locg(
-        apply, x0, args, maxiter=2000, prefilter=prefilter, prefilter_hi=hi, batch_matvec=True
-    )
-    return (
-        eigval,
-        eigvec,
-        converged,
-        3 * iters + 3 + (0 if prefilter is None else prefilter[0] * prefilter[1]),
-    )
-
-
-def lanczos(m, keep):
-    def run(x0, args, hi):
-        theta, x, count, converged, _ = lanczos_ground(apply, x0, args, m=m, keep=keep)
-        return theta, x, converged, count
-
-    return run
-
-
-def reuse(fresh, prefilter):
-    def run(x0, args, hi):
-        theta, x, _, converged, count = locg_reuse(
-            apply, x0, args, hi, fresh=fresh, prefilter=prefilter
-        )
-        return theta, x, converged, count
-
-    return run
-
-
 def device_arm(solve, x0, args, hi):
-    """``(call, matvecs, vectors)`` for ``solve(x0, args, hi) -> (theta, x, converged, matvecs)``, jitted."""
-    fn = jax.jit(lambda x0, args: solve(x0, args, hi))
+    """``(call, vectors)``: ``solve`` (a ``common.py`` arm) jitted; ``call(x0) -> (theta, x, matvecs)``."""
+    fn = jax.jit(lambda x0, args: solve(x0, args, hi)[:4])
 
     def call(x0):
-        theta, x, converged, count = jax.block_until_ready(fn(x0, args))
+        theta, x, count, converged = jax.block_until_ready(fn(x0, args))
         assert bool(converged)
-        return float(theta), np.asarray(x), int(count)
+        return float(theta), x, int(count)
 
     return call, held_vectors(fn, x0, args)
 
@@ -112,9 +92,10 @@ class Counted(LinearOperator):
 
 def arpack_arm(args, x0, ncv):
     """``eigsh`` on the same operator, its vectors crossing to the host; ``ncv + 4`` vectors by formula."""
-    mv = jax.jit(apply)
     size = x0.shape[0]
-    lin = Counted(lambda x: np.asarray(mv(jnp.asarray(x.ravel()), *args)), (size, size), x0.dtype)
+    lin = Counted(
+        lambda x: np.asarray(apply_jit(jnp.asarray(x.ravel()), *args)), (size, size), x0.dtype
+    )
     v0 = np.asarray(x0)
 
     def call(_):
@@ -126,13 +107,13 @@ def arpack_arm(args, x0, ncv):
 
 
 arms = {
-    "locg+pf": lambda x0, a, hi: locg(x0, a, hi, (32, 2)),
-    "locg": lambda x0, a, hi: locg(x0, a, hi, None),
+    "locg+pf": locg,
+    "locg": lambda x0, a, hi: locg(x0, a, hi, prefilter=None),
 }
 arms |= {f"jl{s}": lanczos(*map(int, s.split(":"))) for s in options.jl}
 for spec in options.reuse:
     fresh, _, nopf = spec.partition("-")
-    arms[f"r{spec}"] = reuse(int(fresh), None if nopf else (32, 2))
+    arms[f"r{spec}"] = reuse(int(fresh), prefilter=None if nopf else (32, 2))
 print(
     f"jax {jax.__version__}, n={options.num_qubits}, delta={options.delta}, {jax.devices()[0]}",
     flush=True,

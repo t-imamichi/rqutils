@@ -106,9 +106,16 @@ for pattern in options.patterns:
         print(f"\n{pattern}, {kernel}, N=2^{log2}", flush=True)
         base = ref = None
         for arm in options.arms:
-            argv = [sys.executable, __file__, "--child", arm, kernel, pattern, str(log2)]
-            argv += ["--num-qubits", str(options.num_qubits), "--delta", str(options.delta)]
-            argv += ["--repeats", str(options.repeats)]
+            argv = [
+                sys.executable,
+                __file__,
+                *sys.argv[1:],
+                "--child",
+                arm,
+                kernel,
+                pattern,
+                str(log2),
+            ]
             proc = subprocess.run(argv, capture_output=True, text=True, check=False)
             if proc.returncode:
                 print(f"  {arm:8s} FAILED: {proc.stderr.strip().splitlines()[-1]}", flush=True)

@@ -260,9 +260,9 @@ thresholds of 3.4e-13 / 6.0e-13. Every Lanczos energy matches the shipped one to
 
 | script | measures | arguments |
 | --- | --- | --- |
-| `common.py` | the fixture: `operator`, `uniform`, `residual`, `held_vectors`; a module | — |
+| `common.py` | the fixture (`operator`, `uniform`, `residual`, `held_vectors`) and the arms `locg`, `lanczos`, `reuse`, each returning `(theta, x, matvecs, converged, estimate)`; a module | — |
 | `solver.py` | §1's solver, `lanczos_ground(matvec, x0, args, m, keep, max_matvecs, rtol, verify)`; a module | — |
-| `locg_reuse.py` | §6's solver, `locg_reuse(matvec, x0, args, hi, fresh, verify, maxiter, rtol, prefilter)`; a module | — |
+| `locg_reuse.py` | §6's solver, `locg_reuse(matvec, x0, args, hi, fresh, verify, maxiter, rtol, prefilter) -> (theta, x, matvecs, converged)`; a module | — |
 | `solvers.py` | §2, §6, `poc/fulqrum.md` §4: `ground_locg` against `solver.py`, `locg_reuse.py` and ARPACK on one `"bcsr"` operator | `--num-qubits` 60, `--patterns` type1 type2, `--delta` 0.5, `--log2-sizes` 19 21, `--ncv` 8 20 40, `--jl` 6:2 8:3 12:4, `--reuse` 3 1 2 1-nopf, `--rounds` 5; an empty `--jl` or `--reuse` drops those arms |
 | `honesty.py` | §4, §6: float32 honesty of `ground_locg`, `solver.py` and `locg_reuse.py` | `--num-qubits` 60, `--patterns` type1 type2, `--delta` 0.5, `--log2-sizes` 16 19, `--starts` 4, `--rtol-eps` 4 1 0.5, `--jl` 6:2 8:3 12:4 |
 | `collectives.py` | §5: collectives per loop body on 4 virtual devices | `--n` 4096 |

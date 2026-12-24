@@ -90,7 +90,10 @@ def fixture(pattern, log2):
 
 def built(ham, states, arm):
     """``(ham, states_u, size, pairs, operator)`` as ``sqd`` builds them for ``arm``."""
-    ham, states_p, size = _sqd_inputs(ham, states, None, False, arm, 0.0, None, (32, 2))
+    ham, states_p, size = _sqd_inputs(
+        ham, states, states_size=None, packed=False, matvec=arm, atol=0.0, rtol=None,
+        prefilter=(32, 2),
+    )  # fmt: skip
     states_u = jax.block_until_ready(uniquify_states(states_p, size))
     pairs = _group_pairs(ham, states_u)  # one search for the build and the check, as sqd
     operator = _SPARSE_KERNELS[arm][0](ham, states_u, pairs, jax.sharding.get_mesh())
@@ -149,7 +152,7 @@ def matvec_child(pattern, log2):
     """Both kernels applied warm and interleaved, to one vector and to the batched pair."""
     ham, states = fixture(pattern, log2)
     rng = np.random.default_rng(1)
-    calls, kernels, vec = {}, {}, None
+    calls, kernels, outs, vec = {}, {}, {}, None
     for arm in ARMS:
         _, _, size, _, operator = built(ham, states, arm)
         if vec is None:  # one vector for both arms
@@ -163,9 +166,9 @@ def matvec_child(pattern, log2):
         for shape, v in (("one", vec), ("pair", pair)):
             calls[f"{arm}/{shape}"] = (apply, v, operator)
         kernels[str(arm)] = custom_calls(apply.lower(vec, *operator).compile().as_text())
-        jax.block_until_ready([apply(vec, *operator), apply(pair, *operator)])
-    one = np.asarray(calls["pairs/one"][0](calls["pairs/one"][1], *calls["pairs/one"][2]))
-    other = np.asarray(calls["bcsr/one"][0](calls["bcsr/one"][1], *calls["bcsr/one"][2]))
+        outs[str(arm)] = np.asarray(apply(vec, *operator))
+        jax.block_until_ready(apply(pair, *operator))
+    one, other = outs["pairs"], outs["bcsr"]
     agree = float(np.max(np.abs(one - other)) / np.max(np.abs(one)))
     times = {k: [] for k in calls}
     for _ in range(options.rounds):

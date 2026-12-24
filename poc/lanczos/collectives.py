@@ -3,10 +3,11 @@
 Counts, not timings: CPU virtual devices (``--xla_force_host_platform_device_count``) compile the real
 partitioned program but cannot time an interconnect. The operator is ``test/sharded/allreduce_count.py``'s
 tridiagonal one, whose roll needs one ``all-gather`` per application (a batched pair: one), as ``sqd``'s
-gather does; everything else counted is the solver's. Each compiled ``while`` body is reported with its
-``all-reduce`` events (a combined reduction counts once), ``all-gather`` events and their shapes, and any
-other collective; the Lanczos has two bodies, the step (one matvec) and the restart around it. Each arm's eigenvalue is checked against a run on one
-device without a mesh.
+gather does; everything else counted is the solver's.
+
+Each compiled ``while`` body is reported with its ``all-reduce`` events (a combined reduction counts once),
+its ``all-gather`` events and their shapes, and any other collective. The Lanczos has two bodies, the
+step (one matvec) and the restart around it. Each arm's eigenvalue is checked against a one-device run.
 
 Run: uv run python poc/lanczos/collectives.py [--n 4096]
 """
@@ -37,11 +38,12 @@ COLLECTIVES = ("all-reduce", "all-gather", "reduce-scatter", "all-to-all", "coll
 
 
 def matvec(vec, diag, off):
-    if jax.sharding.get_abstract_mesh().empty:  # the one-device reference
-        return diag * vec + off * (jnp.roll(vec, 1, axis=-1) + jnp.roll(vec, -1, axis=-1))
-    full = jax.sharding.reshard(vec, PartitionSpec(*([None] * vec.ndim)))
+    def reshard(x, spec):  # the one-device reference has no mesh to reshard on
+        return x if jax.sharding.get_abstract_mesh().empty else jax.sharding.reshard(x, spec)
+
+    full = reshard(vec, PartitionSpec(*([None] * vec.ndim)))
     nbr = jnp.roll(full, 1, axis=-1) + jnp.roll(full, -1, axis=-1)
-    return diag * vec + off * jax.sharding.reshard(nbr, jax.typeof(vec).sharding)
+    return diag * vec + off * reshard(nbr, jax.typeof(vec).sharding)
 
 
 def bodies(text):
@@ -63,7 +65,7 @@ def count(hlo):
 n = options.n
 arms = {
     "ground_locg": lambda x, d: ground_locg(matvec, x, (d, 0.3), maxiter=50, batch_matvec=True),
-    "r1": lambda x, d: locg_reuse(matvec, x, (d, 0.3), 2.0, fresh=1, prefilter=None),
+    "r1": lambda x, d: locg_reuse(matvec, x, (d, 0.3), fresh=1, prefilter=None),
     "jl6:2": lambda x, d: lanczos_ground(matvec, x, (d, 0.3), m=6, keep=2),
 }
 reference = {

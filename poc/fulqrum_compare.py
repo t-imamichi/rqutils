@@ -102,8 +102,6 @@ import jax
 jax.config.update("jax_enable_x64", True)
 
 import numpy as np
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # poc/, for its fixtures
 from eigenpair_check_scale import hamming_shells, patterns, xxz
 
 from rqutils.sqd import Matvec, sqd
@@ -134,11 +132,12 @@ if options.child is not None:  # an sqd arm, in this project's interpreter
 
 
 def child(arm, where):
-    python = options.fulqrum_python if arm.startswith("fq-") else sys.executable
+    is_fq = arm.startswith("fq-")
     env = dict(os.environ)
-    if options.threads is not None and arm.startswith("fq-"):
+    if options.threads is not None and is_fq:
         env["OMP_NUM_THREADS"] = str(options.threads)
-    cmd = [python, *(["-I"] if arm.startswith("fq-") else []), __file__, *sys.argv[1:]]
+    cmd = [options.fulqrum_python, "-I"] if is_fq else [sys.executable]
+    cmd += [__file__, *sys.argv[1:]]
     out = subprocess.run(
         [*cmd, "--child", arm, where], env=env, stdout=subprocess.PIPE, text=True, check=True
     )
@@ -170,7 +169,7 @@ for pattern in options.patterns:
         for arm, r in results.items():
             runs = r["runs"]
             if arm.startswith("fq-"):
-                total = med([{"t": x["build"] + x["solve"]} for x in runs], "t")
+                total = statistics.median(x["build"] + x["solve"] for x in runs)
                 detail = (
                     f"  build={med(runs, 'build'):.3f} s  solve={med(runs, 'solve'):.3f} s"
                     f"  matvecs={runs[0]['matvecs']}"
